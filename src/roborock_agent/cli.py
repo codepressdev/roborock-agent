@@ -50,7 +50,7 @@ def _start_helper() -> None:
     sys.exit(f"The robot helper did not start. See {config.LOG_FILE}")
 
 
-def call(cmd: str, **args: Any) -> None:
+def call(cmd: str, quiet: bool = False, **args: Any) -> Any:
     if not config.AUTH_FILE.exists():
         sys.exit("Not signed in. Run: roborock-agent login <your Roborock email>")
     if not _helper_alive():
@@ -59,7 +59,9 @@ def call(cmd: str, **args: Any) -> None:
     if not resp.get("ok"):
         print(json.dumps({"error": resp.get("error")}, indent=1))
         sys.exit(1)
-    print(json.dumps(resp["result"], indent=1, default=str))
+    if not quiet:
+        print(json.dumps(resp["result"], indent=1, default=str))
+    return resp["result"]
 
 
 # ---- setup commands (run here, not in the helper) ---------------------------------
@@ -103,6 +105,10 @@ def names(action: str, nickname: str | None, room: str | None) -> None:
 
 # ---- argument parsing -------------------------------------------------------------
 def main() -> None:
+    _main()
+
+
+def _main() -> None:
     p = argparse.ArgumentParser(prog="roborock-agent", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -122,6 +128,8 @@ def main() -> None:
     s.add_argument("--zone", nargs=4, type=float, metavar=("X0", "Y0", "X1", "Y1"), help="draw a zone")
     sub.add_parser("look", help="photo from the front camera (saved to a file)")
     sub.add_parser("camera-off", help="turn the camera off now")
+    s = sub.add_parser("watch", help="open a live page: camera, map and the agent's commands (this machine only)")
+    s.add_argument("--no-open", action="store_true", help="print the address without opening a browser")
 
     s = sub.add_parser("go-to", help="drive to a room or map point; the robot plans the route")
     s.add_argument("room", nargs="*")
@@ -170,6 +178,13 @@ def main() -> None:
         return
     if a.cmd == "map":
         return call("map", room=a.room, zone=a.zone)
+    if a.cmd == "watch":
+        url = call("watch", quiet=True)["url"]
+        print(json.dumps({"url": url}, indent=1))
+        if not a.no_open:
+            import webbrowser
+            webbrowser.open(url)
+        return
     if a.cmd == "go-to":
         return call("go-to", room=" ".join(a.room) or None, x=a.x, y=a.y)
     if a.cmd == "move":

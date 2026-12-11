@@ -64,6 +64,8 @@ class Camera:
         self._got_frame = asyncio.Event()
         self._started = False
         self.last_used = 0.0
+        self.frame_no = 0
+        self._jpeg_cache: tuple[int, bytes] | None = None
 
     @property
     def is_open(self) -> bool:
@@ -134,6 +136,7 @@ class Camera:
         try:
             while True:
                 self._latest = await track.recv()
+                self.frame_no += 1
                 self._got_frame.set()
         except Exception:  # the track ends when the session closes
             return
@@ -149,6 +152,17 @@ class Camera:
         buf = io.BytesIO()
         img.convert("RGB").save(buf, format="JPEG", quality=80)
         return buf.getvalue()
+
+    def latest_jpeg(self) -> bytes | None:
+        """The newest frame as JPEG, encoded once per frame, for the live viewer. None until a frame arrives."""
+        if self._latest is None:
+            return None
+        if self._jpeg_cache and self._jpeg_cache[0] == self.frame_no:
+            return self._jpeg_cache[1]
+        buf = io.BytesIO()
+        self._latest.to_image().convert("RGB").save(buf, format="JPEG", quality=70)
+        self._jpeg_cache = (self.frame_no, buf.getvalue())
+        return self._jpeg_cache[1]
 
     async def close(self) -> None:
         if self._reader:
@@ -489,6 +503,16 @@ class Robot:
             raise RuntimeError("This robot has no camera.")
         async with self._lock:
             return await self.camera.jpeg()
+
+    async def ensure_camera(self) -> None:
+        """Open the camera for the live viewer if it is not already open."""
+        if self.camera is None:
+            raise RuntimeError("This robot has no camera.")
+        if not self.camera.is_open:
+            async with self._lock:
+                if not self.camera.is_open:
+                    await self.camera.open()
+        self.camera.last_used = time.monotonic()
 
     async def close_camera(self) -> None:
         if self.camera:
