@@ -37,7 +37,7 @@ POLL_ACTIVE_S = 1.0
 POLL_IDLE_S = 3.0
 STATUS_EVERY_S = 3.0
 MAP_EVERY_S = 15.0
-STILL_EVERY_S = 3.0
+STILL_EVERY_S = 10.0  # only a fallback for when live video cannot connect
 
 
 def settings() -> tuple[str, str] | None:
