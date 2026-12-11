@@ -1,7 +1,8 @@
 """Background helper that keeps one robot connection (and a warm camera) for the CLI, then quits when idle.
 
-The CLI starts it on first use. It listens on a Unix socket in config.RUN_DIR, answers one JSON request
-per connection, and exits after IDLE_EXIT_S seconds without requests. It never runs at login.
+The CLI (or the Roborock Live waker, `roborock-agent serve`) starts it on first use. It listens on a Unix socket in
+config.RUN_DIR, answers one JSON request per connection, and exits after IDLE_EXIT_S seconds with no requests, no
+local viewer and the Roborock Live App closed.
 """
 
 from __future__ import annotations
@@ -15,8 +16,9 @@ import time
 import traceback
 from typing import Any
 
-from . import config
+from . import cloud, config
 from .robot import Robot
+from .stream import StreamServer
 from .viewer import Viewer
 
 IDLE_EXIT_S = 600
@@ -27,6 +29,9 @@ class Helper:
     def __init__(self) -> None:
         self.robot = Robot()
         self.viewer = Viewer(self.robot)
+        self.stream = StreamServer(self.robot)
+        cfg = cloud.settings()
+        self.cloud = cloud.CloudLink(self.robot, self.stream, self.viewer, *cfg) if cfg else None
         self.last_request = time.monotonic()
         self.busy = 0
         self.server: asyncio.base_events.Server | None = None
@@ -58,7 +63,8 @@ class Helper:
         if cmd == "ping":
             return "pong"
         if cmd == "watch":
-            return {"url": f"http://127.0.0.1:{self.viewer.port}/", "note": "Live camera, map and agent commands. Local to this machine only."}
+            return {"url": f"http://127.0.0.1:{self.viewer.port}/", "note": "Live camera, map and agent commands. Local to this machine only.",
+                    "roborock_live": "connected" if self.cloud else "not set up"}
         if cmd == "status":
             return await r.status()
         if cmd == "rooms":
@@ -111,6 +117,8 @@ class Helper:
             config.SOCKET.unlink()
         await self.robot.start()
         await self.viewer.start(config.VIEWER_PORT)
+        if self.cloud:
+            await self.cloud.start()
         self.server = await asyncio.start_unix_server(self.handle, path=str(config.SOCKET))
         os.chmod(config.SOCKET, 0o600)
         LOG.info("helper ready")
@@ -119,12 +127,17 @@ class Helper:
                 while self.server.is_serving():
                     await asyncio.sleep(5)
                     last = max(self.last_request, self.viewer.last_seen)
+                    if self.cloud and self.cloud.app_open:
+                        last = time.monotonic()
                     if not self.busy and not self.viewer.viewers and time.monotonic() - last > IDLE_EXIT_S:
                         LOG.info("idle, exiting")
                         break
         finally:
             if config.SOCKET.exists():
                 config.SOCKET.unlink()
+            if self.cloud:
+                await self.cloud.close()
+            await self.stream.close()
             await self.viewer.close()
             await self.robot.close()
 

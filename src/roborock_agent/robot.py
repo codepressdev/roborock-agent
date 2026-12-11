@@ -7,6 +7,7 @@ Credentials are read from the private files in config.HOME, never from arguments
 from __future__ import annotations
 
 import asyncio
+import fractions
 import io
 import json
 import logging
@@ -30,6 +31,8 @@ MAX_SPEED = 0.3  # m/s, the limit the Roborock app uses
 MAX_TURN_DEG_S = 90.0
 MAX_MOVE_MS = 3000
 CAMERA_IDLE_S = 120
+CAMERA_STALL_S = 8
+_CLOCK_START = time.monotonic()
 DONE_STATES = {"idle", "charging", "charging_complete", "paused", "error", "charging_problem", "device_offline", "locked"}
 
 
@@ -63,9 +66,25 @@ class Camera:
         self._reader: asyncio.Task | None = None
         self._got_frame = asyncio.Event()
         self._started = False
+        self.opened_at = 0.0
         self.last_used = 0.0
         self.frame_no = 0
+        self.last_frame_at = 0.0
         self._jpeg_cache: tuple[int, bytes] | None = None
+        self._subscribers: set[asyncio.Queue] = set()
+
+    def subscribe(self) -> asyncio.Queue:
+        """A queue that always holds only the newest frame, for a live-video relay."""
+        q: asyncio.Queue = asyncio.Queue(maxsize=1)
+        self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue) -> None:
+        self._subscribers.discard(q)
+
+    @property
+    def subscribers(self) -> int:
+        return len(self._subscribers)
 
     @property
     def is_open(self) -> bool:
@@ -127,7 +146,7 @@ class Camera:
                     break
                 await asyncio.sleep(0.5)
             await asyncio.wait_for(self._got_frame.wait(), timeout=20)
-            self.last_used = time.monotonic()
+            self.last_used = self.opened_at = time.monotonic()
         except BaseException:
             await self.close()
             raise
@@ -135,10 +154,19 @@ class Camera:
     async def _read(self, track) -> None:  # noqa: ANN001
         try:
             while True:
-                self._latest = await track.recv()
+                self._latest = frame = await track.recv()
+                # Re-stamp by arrival on one shared 90 kHz clock, so every live-video viewer can send it unchanged.
+                frame.pts = int((time.monotonic() - _CLOCK_START) * 90_000)
+                frame.time_base = fractions.Fraction(1, 90_000)
                 self.frame_no += 1
+                self.last_frame_at = time.monotonic()
                 self._got_frame.set()
-        except Exception:  # the track ends when the session closes
+                for q in self._subscribers:
+                    if q.full():
+                        q.get_nowait()
+                    q.put_nowait(frame)
+        except Exception as e:  # the track ends when the session closes
+            LOG.info("camera stream ended: %r", e)
             return
 
     async def jpeg(self, max_width: int = 1280) -> bytes:
@@ -224,12 +252,24 @@ class Robot:
             await self._mgr.close()
 
     async def _close_idle_camera(self) -> None:
+        """Turn the camera off when nobody used it for a while; restart it when live video stalls."""
         while True:
-            await asyncio.sleep(10)
+            await asyncio.sleep(2)
             cam = self.camera
-            if cam and cam.is_open and time.monotonic() - cam.last_used > CAMERA_IDLE_S:
+            if not cam or not cam.is_open:
+                continue
+            now = time.monotonic()
+            if not cam.subscribers and now - cam.last_used > CAMERA_IDLE_S:
                 async with self._lock:
                     await cam.close()
+            elif cam.subscribers and now - max(cam.last_frame_at, cam.opened_at) > CAMERA_STALL_S:
+                LOG.info("camera sent nothing for %ss while live video is on, restarting it", CAMERA_STALL_S)
+                try:
+                    async with self._lock:
+                        await cam.close()
+                        await cam.open()
+                except Exception as e:  # tried again on the next pass
+                    LOG.warning("camera restart failed: %s", e)
 
     async def _send(self, command: str, params: Any = None) -> Any:
         return await self.v1.command.send(command, params)
