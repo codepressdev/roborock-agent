@@ -49,5 +49,7 @@ Work out from the photo which room it is and what is nearby (furniture, doorways
 
 - If a `look` shows a cable, sock, pet mess, liquid on a vacuuming run, or a person or pet in the way, `stop` and tell the person.
 - Never drive toward stairs; the robot's cliff sensors help but do not rely on them.
+- The camera stays exactly as it is while the robot runs a job: `camera-off` is refused then, and the helper never restarts it mid-job, because switching the robot's camera on or off mid-job can make it drop the job and resume as a whole-home clean. Take your `look`s before starting a job or after it ends.
+- `--route` only applies when mopping; the robot refuses it in vacuum mode.
 - Only one camera viewer at a time: if `look` fails, the Roborock app may be showing the camera.
 - The robot's room names come from the Roborock app. The person's nicknames (like "my bedroom") are set with `roborock-agent name set "my bedroom" <room number>`.

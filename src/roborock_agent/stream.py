@@ -50,6 +50,8 @@ class RobotVideoTrack(VideoStreamTrack):
                 frame = await asyncio.wait_for(self.queue.get(), STALL_S)
                 break
             except asyncio.TimeoutError:
+                if self.robot.job_running():
+                    continue  # never restart the camera mid-job; the browser keeps the last frame meanwhile
                 LOG.info("no robot frame for %ss, reopening the camera", STALL_S)
                 await self.robot.ensure_camera()
         self.robot.camera.last_used = time.monotonic()

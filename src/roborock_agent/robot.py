@@ -32,6 +32,9 @@ MAX_TURN_DEG_S = 90.0
 MAX_MOVE_MS = 3000
 CAMERA_IDLE_S = 120
 CAMERA_STALL_S = 8
+JOB_CHECK_S = 10
+JOB_COMMANDS = {"app_goto_target", "app_zoned_clean", "app_segment_clean", "app_spot", "app_charge", "app_start"}
+JOB_GRACE_S = 30  # a job counts as running this long after the last busy reading
 _CLOCK_START = time.monotonic()
 DONE_STATES = {"idle", "charging", "charging_complete", "paused", "error", "charging_problem", "device_offline", "locked"}
 
@@ -219,6 +222,8 @@ class Robot:
         self._seq = 0
         self._lock = asyncio.Lock()
         self._idle_task: asyncio.Task | None = None
+        self._job_until = 0.0  # monotonic time until which a cleaning job counts as running
+        self._job_checked = 0.0
 
     # ---- lifecycle -------------------------------------------------------
     async def start(self) -> None:
@@ -251,12 +256,42 @@ class Robot:
         if self._mgr:
             await self._mgr.close()
 
+    def job_running(self) -> bool:
+        """True while the robot runs a job (cleaning, going somewhere, docking), from the last status read.
+
+        The camera must not be switched on or off then: starting or stopping the robot's preview mid-job can make
+        it drop the job and resume as a whole-home clean.
+        """
+        return time.monotonic() < self._job_until
+
+    def note_state(self, state: str | None) -> None:
+        if state and state not in DONE_STATES:
+            self._job_until = time.monotonic() + JOB_GRACE_S
+        elif state:
+            self._job_until = 0.0
+
+    async def _refresh_job_state(self) -> None:
+        if time.monotonic() - self._job_checked < JOB_CHECK_S:
+            return
+        self._job_checked = time.monotonic()
+        try:
+            await self.v1.status.refresh()
+            self.note_state(self.v1.status.state_name)
+        except Exception as e:  # keep the last known state; a lost read must not unlock the camera
+            LOG.info("status read failed: %s", e)
+
     async def _close_idle_camera(self) -> None:
-        """Turn the camera off when nobody used it for a while; restart it when live video stalls."""
+        """Turn the camera off when nobody used it for a while; restart it when live video stalls.
+
+        Neither happens while a job runs (see job_running): the camera then stays exactly as it is.
+        """
         while True:
             await asyncio.sleep(2)
             cam = self.camera
             if not cam or not cam.is_open:
+                continue
+            await self._refresh_job_state()
+            if self.job_running():
                 continue
             now = time.monotonic()
             if not cam.subscribers and now - cam.last_used > CAMERA_IDLE_S:
@@ -272,7 +307,10 @@ class Robot:
                     LOG.warning("camera restart failed: %s", e)
 
     async def _send(self, command: str, params: Any = None) -> Any:
-        return await self.v1.command.send(command, params)
+        reply = await self.v1.command.send(command, params)
+        if command in JOB_COMMANDS:
+            self.note_state("cleaning")  # hold the camera steady from the moment a job starts
+        return reply
 
     # ---- rooms and names -------------------------------------------------
     def _aliases(self) -> dict[str, int]:
@@ -422,6 +460,7 @@ class Robot:
         while time.monotonic() - start < timeout_s:
             await self.v1.status.refresh()
             last = self.v1.status.state_name or ""
+            self.note_state(last)
             if last not in DONE_STATES:
                 busy_seen = True
             elif busy_seen or time.monotonic() - start > 20:
@@ -442,6 +481,9 @@ class Robot:
             if water:
                 await self._send("set_water_box_custom_mode", [WaterModes[water.upper()].code])
             if route:
+                if mode == "vacuum":
+                    raise ValueError("The route (standard, deep, deep_plus, fast) only applies when mopping; "
+                                     "this robot refuses it in vacuum mode.")
                 await self._send("set_mop_mode", [CleanRoutes[route.upper()].code])
         return await self.status()
 
@@ -555,6 +597,9 @@ class Robot:
         self.camera.last_used = time.monotonic()
 
     async def close_camera(self) -> None:
+        if self.job_running():
+            raise RuntimeError("The robot is running a job; the camera stays on until it ends (switching it off "
+                               "mid-job can make the robot drop the job).")
         if self.camera:
             async with self._lock:
                 await self.camera.close()
