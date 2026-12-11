@@ -11,6 +11,9 @@ OUT_DIR = HOME / "out"
 RUN_DIR = HOME / "run"
 SOCKET = RUN_DIR / "agent.sock"
 LOG_FILE = RUN_DIR / "helper.log"
+WAKER_LOG = RUN_DIR / "serve.log"
+# Roborock Live (a CodePress App): ROBOROCK_LIVE_URL and ROBOROCK_LIVE_TOKEN, the App backend's external access.
+CLOUD_FILE = HOME / "cloud.env"
 
 
 def ensure_home() -> None:
@@ -25,3 +28,16 @@ def write_private(path: pathlib.Path, text: str) -> None:
     os.chmod(path, 0o600)
 
 VIEWER_PORT = int(os.environ.get("ROBOROCK_AGENT_PORT", "8765"))
+
+
+def read_env(path: pathlib.Path) -> dict[str, str]:
+    """KEY=VALUE lines from a private env file; empty when the file is missing."""
+    if not path.exists():
+        return {}
+    out = {}
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip().strip('"').strip("'")
+    return out

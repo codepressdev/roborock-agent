@@ -52,9 +52,19 @@ go-to NAME | go-to --x X --y Y | move SPEED [TURN] [MS] | stop | dock
 mode [vacuum|mop|vac_and_mop] [--suction ...] [--water ...] [--route ...]
 clean-room NAME | clean-zone X0 Y0 X1 Y1 | clean-here [--size MM] | spot
 wait [--timeout S] | coverage X0 Y0 X1 Y1 | quit
+cloud [--url URL] [--token-stdin] | serve | service install|uninstall|status
 ```
 
 Manual driving is capped at 0.3 m/s, 90°/s and 3-second bursts.
+
+## Watch from anywhere (optional)
+
+`watch` is local to your machine. To watch from your phone or another network, the helper can stream to a web page you host, such as a private CodePress App ("Roborock Live"), whose backend implements a small handshake API (`/api/roborock_live/...`: `stream/offer`, `stream/answer`, `helper/poll`, `helper/answer`, `ingest`, `live`).
+
+1. Save the backend's address and token: `roborock-agent cloud --url https://…/proxy`, then `roborock-agent cloud --token-stdin` (or write `ROBOROCK_LIVE_URL` and `ROBOROCK_LIVE_TOKEN` into `~/.roborock-agent/cloud.env`).
+2. Run the waker at login: `roborock-agent service install` (launchd on macOS, a systemd user service on Linux; on Windows, which is not supported for the waker, run `roborock-agent serve` yourself).
+
+Opening the page wakes the helper, which connects to the robot and turns on the camera. Video goes straight from your machine to the browser over WebRTC at the camera's own rate (about 12 frames a second on a Qrevo Edge); the backend only passes the handshake, status, map and a still picture. Networks that block direct connections (some phone carriers) fall back to the still picture. The waker makes one small request every few seconds and never talks to the robot.
 
 ## How it works
 
@@ -62,6 +72,7 @@ Manual driving is capped at 0.3 m/s, 90°/s and 3-second bursts.
 - The camera is a WebRTC stream, signalled through Roborock's cloud, received with `aiortc`. The robot ignores large offers, so only IPv4 candidates are sent.
 - `go-to` uses the robot's own go-to-point navigation; room targets are picked well inside the room's floor on the map.
 - The live viewer is an aiohttp server inside the helper: an MJPEG stream of the camera and a page polling status and the map. While it is open the camera stays on and the helper does not idle out; change the port with `ROBOROCK_AGENT_PORT` (default 8765).
+- Live video to a browser re-sends each robot frame on a separate WebRTC connection per viewer (`stream.py`). If the robot's stream stalls while someone watches, the camera is restarted.
 - Coverage compares the cleaning path the robot reports with the floor cells of the rectangle.
 
 ## License

@@ -103,6 +103,19 @@ def names(action: str, nickname: str | None, room: str | None) -> None:
     print(json.dumps(aliases, indent=1))
 
 
+def cloud_setup(url: str | None, token_stdin: bool) -> None:
+    """Save Roborock Live's address (and, from stdin, its token) in the private cloud.env, keeping other lines."""
+    env = config.read_env(config.CLOUD_FILE)
+    if url:
+        env["ROBOROCK_LIVE_URL"] = url.rstrip("/")
+    if token_stdin:
+        env["ROBOROCK_LIVE_TOKEN"] = sys.stdin.readline().strip()
+    if url or token_stdin:
+        config.write_private(config.CLOUD_FILE, "".join(f"{k}={v}\n" for k, v in env.items()))
+    print(json.dumps({"url": env.get("ROBOROCK_LIVE_URL"), "token": "set" if env.get("ROBOROCK_LIVE_TOKEN") else "missing",
+                      "file": str(config.CLOUD_FILE)}, indent=1))
+
+
 # ---- argument parsing -------------------------------------------------------------
 def main() -> None:
     _main()
@@ -163,6 +176,13 @@ def _main() -> None:
     s.add_argument("--timeout", type=int, default=900, help="seconds (default 900)")
     sub.add_parser("quit", help="stop the background helper now")
 
+    s = sub.add_parser("cloud", help="set up Roborock Live (the CodePress App): show or save its address and token")
+    s.add_argument("--url", help="the App backend's external access URL, ending in /proxy")
+    s.add_argument("--token-stdin", action="store_true", help="read the external access token from stdin")
+    sub.add_parser("serve", help="the waker: start the helper whenever Roborock Live is opened (runs until stopped)")
+    s = sub.add_parser("service", help="run the waker at login: install | uninstall | status")
+    s.add_argument("action", choices=["install", "uninstall", "status"])
+
     a = p.parse_args()
     if a.cmd == "login":
         return login(a.email)
@@ -170,6 +190,15 @@ def _main() -> None:
         return set_pattern()
     if a.cmd == "name":
         return names(a.action, a.nickname, a.room)
+    if a.cmd == "cloud":
+        return cloud_setup(a.url, a.token_stdin)
+    if a.cmd == "serve":
+        from . import cloud
+        return cloud.serve()
+    if a.cmd == "service":
+        from . import cloud
+        print(json.dumps(cloud.service(a.action), indent=1))
+        return
     if a.cmd == "quit":
         if _helper_alive():
             print(json.dumps(asyncio.run(_request("quit", {}))["result"]))
