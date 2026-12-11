@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.egg-info/
+dist/
+# private files never belong here; they live in ~/.roborock-agent
+auth.json
+camera.env
+names.json
+*.pickle
+*.png
+*.jpg

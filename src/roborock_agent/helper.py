@@ -1,0 +1,129 @@
+"""Background helper that keeps one robot connection (and a warm camera) for the CLI, then quits when idle.
+
+The CLI starts it on first use. It listens on a Unix socket in config.RUN_DIR, answers one JSON request
+per connection, and exits after IDLE_EXIT_S seconds without requests. It never runs at login.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import sys
+import time
+import traceback
+from typing import Any
+
+from . import config
+from .robot import Robot
+
+IDLE_EXIT_S = 600
+LOG = logging.getLogger("roborock_agent.helper")
+
+
+class Helper:
+    def __init__(self) -> None:
+        self.robot = Robot()
+        self.last_request = time.monotonic()
+        self.busy = 0
+        self.server: asyncio.base_events.Server | None = None
+
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self.busy += 1
+        self.last_request = time.monotonic()
+        try:
+            req = json.loads(await reader.readline())
+            result = await self.dispatch(req.get("cmd", ""), req.get("args", {}))
+            resp: dict[str, Any] = {"ok": True, "result": result}
+        except Exception as e:  # report every failure to the CLI
+            LOG.warning("request failed: %s", traceback.format_exc())
+            resp = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        finally:
+            self.busy -= 1
+            self.last_request = time.monotonic()
+        writer.write((json.dumps(resp, default=str) + "\n").encode())
+        await writer.drain()
+        writer.close()
+
+    async def dispatch(self, cmd: str, a: dict[str, Any]) -> Any:
+        r = self.robot
+        out = config.OUT_DIR
+        if cmd == "ping":
+            return "pong"
+        if cmd == "status":
+            return await r.status()
+        if cmd == "rooms":
+            return {str(k): v for k, v in (await r.rooms()).items()}
+        if cmd == "map":
+            png, info = await r.map(room=a.get("room"), zone=a.get("zone"))
+            path = out / "map.png"
+            path.write_bytes(png)
+            return {"image": str(path), **info}
+        if cmd == "look":
+            path = out / "look.jpg"
+            path.write_bytes(await r.look())
+            return {"image": str(path)}
+        if cmd == "camera-off":
+            await r.close_camera()
+            return {"camera": "off"}
+        if cmd == "go-to":
+            return await r.go_to(room=a.get("room"), x=a.get("x"), y=a.get("y"))
+        if cmd == "move":
+            return await r.move(a["speed"], a.get("turn", 0.0), a.get("ms", 1000))
+        if cmd == "stop":
+            return await r.stop()
+        if cmd == "dock":
+            return await r.dock()
+        if cmd == "mode":
+            return await r.set_mode(a.get("mode"), a.get("suction"), a.get("water"), a.get("route"))
+        if cmd == "clean-room":
+            return await r.clean_room(a["room"], a.get("repeats", 1))
+        if cmd == "clean-zone":
+            return await r.clean_zone(*a["zone"], repeats=a.get("repeats", 1))
+        if cmd == "clean-here":
+            return await r.clean_here(a.get("size", 1000), a.get("repeats", 1))
+        if cmd == "spot":
+            return await r.spot()
+        if cmd == "coverage":
+            png, cov = await r.coverage(*a["zone"])
+            path = out / "coverage.png"
+            path.write_bytes(png)
+            return {"image": str(path), **cov}
+        if cmd == "wait":
+            return await r.wait(a.get("timeout", 900))
+        if cmd == "quit":
+            asyncio.get_running_loop().call_later(0.2, self.server.close)
+            return {"helper": "stopping"}
+        raise ValueError(f"Unknown command: {cmd}")
+
+    async def run(self) -> None:
+        config.ensure_home()
+        if config.SOCKET.exists():
+            config.SOCKET.unlink()
+        await self.robot.start()
+        self.server = await asyncio.start_unix_server(self.handle, path=str(config.SOCKET))
+        os.chmod(config.SOCKET, 0o600)
+        LOG.info("helper ready")
+        try:
+            async with self.server:
+                while self.server.is_serving():
+                    await asyncio.sleep(5)
+                    if not self.busy and time.monotonic() - self.last_request > IDLE_EXIT_S:
+                        LOG.info("idle, exiting")
+                        break
+        finally:
+            if config.SOCKET.exists():
+                config.SOCKET.unlink()
+            await self.robot.close()
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s",
+                        stream=sys.stderr)
+    logging.getLogger("roborock").setLevel(logging.WARNING)
+    asyncio.run(Helper().run())
+
+
+if __name__ == "__main__":
+    main()

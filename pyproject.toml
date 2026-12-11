@@ -1,0 +1,22 @@
+[project]
+name = "roborock-agent"
+version = "0.1.0"
+description = "Let an AI agent see through and drive a Roborock robot vacuum: camera, map, go-to, manual driving, zone cleaning and coverage checks."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+  "python-roborock>=7.40",
+  "aiortc>=1.9",
+  "pillow>=10",
+]
+
+[project.scripts]
+roborock-agent = "roborock_agent.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/roborock_agent"]

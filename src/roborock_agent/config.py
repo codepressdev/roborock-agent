@@ -1,0 +1,25 @@
+"""Where roborock-agent keeps its private files: sign-in, camera pattern, room nicknames, images and the helper socket."""
+import os
+import pathlib
+
+HOME = pathlib.Path(os.environ.get("ROBOROCK_AGENT_HOME", pathlib.Path.home() / ".roborock-agent")).expanduser()
+AUTH_FILE = HOME / "auth.json"
+CAMERA_FILE = HOME / "camera.env"
+NAMES_FILE = HOME / "names.json"
+CACHE_FILE = HOME / "device_cache.pickle"
+OUT_DIR = HOME / "out"
+RUN_DIR = HOME / "run"
+SOCKET = RUN_DIR / "agent.sock"
+LOG_FILE = RUN_DIR / "helper.log"
+
+
+def ensure_home() -> None:
+    for d in (HOME, OUT_DIR, RUN_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+
+
+def write_private(path: pathlib.Path, text: str) -> None:
+    ensure_home()
+    path.write_text(text)
+    os.chmod(path, 0o600)
