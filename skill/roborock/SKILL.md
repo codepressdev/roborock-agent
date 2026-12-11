@@ -26,11 +26,12 @@ Use the `roborock-agent` command. Every command prints JSON; commands that make 
 | `spot` | Roborock's built-in spot clean around the robot |
 | `wait [--timeout S]` | block until the current job ends |
 | `coverage X0 Y0 X1 Y1` | share of a rectangle's floor the last job's path covered, with a picture marking missed cells red |
+| `watch [--no-open]` | open a live page for the person: camera stream, map, status and your commands (prints its `url`) |
 | `camera-off`, `quit` | turn the camera off; stop the helper |
 
 ## How to work
 
-1. Start with `status` and `map` (cropped with `--room` when you know the room). Read coordinates off the grid labels.
+1. Run `roborock-agent watch` first and give the person the `url` it prints (or open it for them), so they can watch live. Then `status` and `map` (cropped with `--room` when you know the room). Read coordinates off the grid labels.
 2. To get somewhere, use `go-to`. Use `move` only for the last metre, in short bursts, with a `look` after each one.
 3. Clean with `clean-zone` or `clean-here` rather than by driving: the robot's own cleaning runs the brushes, suction and mop. Manual `move` may not clean at all.
 4. After a job, run `wait`, then `coverage` on the same rectangle and open its picture. Red cells inside the zone were missed. If something important was missed, try again, for example a smaller zone or `--repeats 2`, and check again.

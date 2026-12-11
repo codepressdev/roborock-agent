@@ -14,6 +14,7 @@ It is a command line tool plus a [Claude Code skill](skill/roborock/SKILL.md). N
 - **Drive**: go to a room or map point (the robot plans the route), or short manual bursts for the last metre.
 - **Clean**: a room, a rectangle, a square around the robot, or a spot clean, in vacuum, mop or vacuum-and-mop mode with chosen suction and water.
 - **Check**: how much of an area the last job's path actually covered, with missed cells marked red on the map.
+- **Watch**: `roborock-agent watch` opens a live page with the camera stream, the map with the robot's position, its status, and every command the agent sends, so you see what the agent sees. It is served on 127.0.0.1 only, never on your network.
 
 Tested on a Roborock Qrevo Edge 3 Pro (`roborock.vacuum.a296`). Robots using Roborock's V1 protocol with a camera should work; robots without a camera can do everything except `look`.
 
@@ -46,7 +47,7 @@ Your sign-in, camera pattern, nicknames and pictures live in `~/.roborock-agent`
 ## Commands
 
 ```
-status | rooms | map [--room NAME] [--zone X0 Y0 X1 Y1] | look | camera-off
+status | rooms | map [--room NAME] [--zone X0 Y0 X1 Y1] | look | camera-off | watch [--no-open]
 go-to NAME | go-to --x X --y Y | move SPEED [TURN] [MS] | stop | dock
 mode [vacuum|mop|vac_and_mop] [--suction ...] [--water ...] [--route ...]
 clean-room NAME | clean-zone X0 Y0 X1 Y1 | clean-here [--size MM] | spot
@@ -60,6 +61,7 @@ Manual driving is capped at 0.3 m/s, 90°/s and 3-second bursts.
 - `python-roborock` connects to the robot over your local network or Roborock's cloud.
 - The camera is a WebRTC stream, signalled through Roborock's cloud, received with `aiortc`. The robot ignores large offers, so only IPv4 candidates are sent.
 - `go-to` uses the robot's own go-to-point navigation; room targets are picked well inside the room's floor on the map.
+- The live viewer is an aiohttp server inside the helper: an MJPEG stream of the camera and a page polling status and the map. While it is open the camera stays on and the helper does not idle out; change the port with `ROBOROCK_AGENT_PORT` (default 8765).
 - Coverage compares the cleaning path the robot reports with the floor cells of the rectangle.
 
 ## License

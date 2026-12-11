@@ -17,6 +17,7 @@ from typing import Any
 
 from . import config
 from .robot import Robot
+from .viewer import Viewer
 
 IDLE_EXIT_S = 600
 LOG = logging.getLogger("roborock_agent.helper")
@@ -25,6 +26,7 @@ LOG = logging.getLogger("roborock_agent.helper")
 class Helper:
     def __init__(self) -> None:
         self.robot = Robot()
+        self.viewer = Viewer(self.robot)
         self.last_request = time.monotonic()
         self.busy = 0
         self.server: asyncio.base_events.Server | None = None
@@ -32,13 +34,17 @@ class Helper:
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.busy += 1
         self.last_request = time.monotonic()
+        cmd, args = "?", {}
         try:
             req = json.loads(await reader.readline())
-            result = await self.dispatch(req.get("cmd", ""), req.get("args", {}))
+            cmd, args = req.get("cmd", ""), req.get("args", {})
+            result = await self.dispatch(cmd, args)
             resp: dict[str, Any] = {"ok": True, "result": result}
+            self.viewer.record(cmd, args, True)
         except Exception as e:  # report every failure to the CLI
             LOG.warning("request failed: %s", traceback.format_exc())
             resp = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            self.viewer.record(cmd, args, False, resp["error"])
         finally:
             self.busy -= 1
             self.last_request = time.monotonic()
@@ -51,6 +57,8 @@ class Helper:
         out = config.OUT_DIR
         if cmd == "ping":
             return "pong"
+        if cmd == "watch":
+            return {"url": f"http://127.0.0.1:{self.viewer.port}/", "note": "Live camera, map and agent commands. Local to this machine only."}
         if cmd == "status":
             return await r.status()
         if cmd == "rooms":
@@ -102,6 +110,7 @@ class Helper:
         if config.SOCKET.exists():
             config.SOCKET.unlink()
         await self.robot.start()
+        await self.viewer.start(config.VIEWER_PORT)
         self.server = await asyncio.start_unix_server(self.handle, path=str(config.SOCKET))
         os.chmod(config.SOCKET, 0o600)
         LOG.info("helper ready")
@@ -109,12 +118,14 @@ class Helper:
             async with self.server:
                 while self.server.is_serving():
                     await asyncio.sleep(5)
-                    if not self.busy and time.monotonic() - self.last_request > IDLE_EXIT_S:
+                    last = max(self.last_request, self.viewer.last_seen)
+                    if not self.busy and not self.viewer.viewers and time.monotonic() - last > IDLE_EXIT_S:
                         LOG.info("idle, exiting")
                         break
         finally:
             if config.SOCKET.exists():
                 config.SOCKET.unlink()
+            await self.viewer.close()
             await self.robot.close()
 
 

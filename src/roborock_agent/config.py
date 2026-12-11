@@ -23,3 +23,5 @@ def write_private(path: pathlib.Path, text: str) -> None:
     ensure_home()
     path.write_text(text)
     os.chmod(path, 0o600)
+
+VIEWER_PORT = int(os.environ.get("ROBOROCK_AGENT_PORT", "8765"))
