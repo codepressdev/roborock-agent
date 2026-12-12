@@ -185,7 +185,14 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         return [(round(t, 3), op) for t, mode, op in self.trace
                 if mode == "local" and op not in (C.GET_STATUS, C.GET_ROOM_MAPPING)]
 
-    async def test_two_viewers_share_local_preview_until_frames_then_map(self):
+    def approved(self):
+        attempt = self.r.remote = cloud.Attempt(self.link)
+        attempt.binding["challenge"] = "4" * 64
+        attempt.answered.set()
+        self.link._call.return_value = {"phase": "answered", "lease_ms": 8000}
+        return attempt
+
+    async def test_local_and_remote_share_preview_until_frames_then_map(self):
         cam = self.v1_camera()
         await self.channel._local_connect()
         frames = asyncio.Queue()
@@ -202,8 +209,12 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
 
         self.responses.update({C.START_CAMERA_PREVIEW: start, C.GET_DEVICE_ICE: ice})
         with self.assertLogs(transport.LOG, level="INFO") as logs:
-            a, b, snap = await asyncio.wait_for(asyncio.gather(
-                self.stream.answer("a"), self.stream.answer("b"), self.r.watch_map()), 2)
+            local = cam.subscribe()
+            attempt = self.approved()
+            remote = stream.RobotVideoTrack(self.r, attempt)
+            remote.queue = cam.subscribe(remote=True)
+            await asyncio.wait_for(asyncio.gather(self.r.ensure_camera(), self.r.open_remote(attempt)), 2)
+            snap = await self.r.watch_map()
         self.assertEqual(len(self.starts), 1)
         self.assertEqual(self.starts[0]["client_id"], "fixture")
         self.assertEqual(self.starts[0]["password"], hash_camera_password("1234"))
@@ -211,14 +222,12 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
                          ["lan start_camera_preview"])
         self.assertEqual(cam._pc.config.iceServers, [])
         self.assertEqual(cam.subscribers, 2)
-        for pc in (a, b):
-            self.assertEqual(pc.config.iceServers, stream.ICE_SERVERS)
         self.assertEqual(cam.frame_no, 1)
         self.assertLess(cam.last_frame_at, snap.captured)
         self.assertEqual(self.mqtt, [(0, C.GET_NETWORK_INFO), (5, C.GET_MAP_V1)])
 
         async def received_pts():
-            pair = await asyncio.wait_for(asyncio.gather(*(t.recv() for t in self.stream.peers.values())), 1)
+            pair = await asyncio.wait_for(asyncio.gather(local.get(), remote.recv()), 1)
             self.assertEqual(pair[0].pts, pair[1].pts)
             return pair[0].pts
 
@@ -227,7 +236,8 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         frames.put_nowait(VideoFrame(2, 2))
         self.assertGreater(await received_pts(), first)
         self.assertEqual(cam.frame_no, 2)
-        await self.stream.close()
+        remote.stop()
+        cam.unsubscribe(local)
         with self.assertLogs(transport.LOG, level="INFO") as logs:
             await self.r.close_camera()
         self.assertEqual([r.getMessage() for r in logs.records], ["lan stop_camera_preview"])
@@ -424,17 +434,15 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
             return []
 
         self.responses[C.GET_DEVICE_ICE] = ice
-        first = asyncio.create_task(self.stream.answer("a"))
-        second = asyncio.create_task(self.stream.answer("b"))
+        first = asyncio.create_task(self.r.ensure_camera())
+        second = asyncio.create_task(self.r.ensure_camera())
         watch = asyncio.create_task(self.viewer._refresh_map())
         look = asyncio.create_task(self.r.look())
-        still = asyncio.create_task(self.link._push_still())
         await asyncio.wait_for(waiting.wait(), 2)
         self.assertFalse(cam.is_open)
         first.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await first
-        self.assertEqual(cam.subscribers, 1)
         self.assertFalse(second.done())
         with self.assertRaises(RuntimeError):
             await self.r.map()
@@ -442,38 +450,33 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(op == "app_pause" for _, _, op in self.trace))
         self.assertNotIn(C.GET_MAP_V1, [op for _, op in self.mqtt])
         resume.set()
-        pc, _, photo, _ = await asyncio.gather(second, watch, look, still)
+        _, _, photo = await asyncio.gather(second, watch, look)
         self.assertEqual(photo, b"still")
-        self.assertEqual(self.link._frame, 1)
         self.assertEqual(self.mqtt, [(0, C.START_CAMERA_PREVIEW), (1.5, C.GET_TURN_SERVER),
                                      (3, C.SEND_SDP_TO_ROBOT), (4.5, C.GET_DEVICE_SDP),
                                      (6, C.GET_DEVICE_ICE), (11, C.GET_MAP_V1)])
-        other = await self.stream.answer("c")
-        pc.connectionState = "failed"
-        await pc.events["connectionstatechange"]()
-        self.assertEqual(self.stream.viewers, 1)
-        self.assertEqual(cam.subscribers, 1)
         self.clock.now += 10
         await asyncio.gather(self.r.ensure_camera(), self.r.ensure_camera())
         self.assertEqual(sum(op == C.START_CAMERA_PREVIEW for _, op in self.mqtt), 2)
-        await self.stream.drop(other)
         self.assertEqual(cam.subscribers, 0)
         self.assertTrue(cam.is_open)
 
     async def test_wrapped_timeout_cooldown_restart_and_one_recovery(self):
         cam = self.camera()
         self.responses[C.GET_TURN_SERVER] = self.timeout
-        await self.link._answer({"id": 1, "sdp": "offer"})
+        with self.assertRaises(transport.CloudBusy):
+            await self.r.open_remote(self.approved())
         self.assertFalse(cam.is_open)
         self.assertEqual(cam.subscribers, 0)
-        self.assertEqual(self.link._call.call_args.args[-1], {"id": 1, "error": "Cloud busy. Retrying in 75 s."})
+        self.assertEqual(self.r.cloud.retry_s, 75)
         self.clock.now += 7.2
         await self.link._push_status()
         self.assertEqual(self.link._call.call_args.args[-1]["status"]["cloud_retry_s"], 68)
         self.r.cloud = self.channel.scheduler = self.scheduler()
         cam._trait._rpc_channel = self.channel.mqtt_rpc_channel
-        await self.link._answer({"id": 2, "sdp": "offer"})
-        self.assertEqual(self.link._call.call_args.args[-1]["error"], "Cloud busy. Retrying in 68 s.")
+        with self.assertRaises(transport.CloudBusy):
+            await self.r.open_remote(self.approved())
+        self.assertEqual(self.r.cloud.retry_s, 68)
         await self.link._push_map()
         await self.r._cleanup_preview()
         with self.assertRaises(RoborockException):
@@ -629,11 +632,10 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.r.cloud.retry_s, 75)
         self.assertEqual(self.mqtt, [(0, C.GET_DEVICE_SDP)])
 
-    async def test_map_timeout_leaves_stream_and_stills_running(self):
+    async def test_map_timeout_leaves_local_stream_and_status_running(self):
         cam = self.camera()
         self.camera_ready(cam)
         await self.r.ensure_camera()
-        await self.link._push_still()
         self.responses[C.GET_MAP_V1] = self.timeout
         with self.assertRaises(transport.CloudBusy):
             await self.link._push_map()
@@ -642,24 +644,35 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         self.link._push()
         await asyncio.gather(*self.link._work.values())
         self.assertTrue(cam.is_open)
-        self.assertEqual(self.link._frame, 2)
         self.assertEqual(self.link._sent["status"], 16)
         self.assertEqual(self.mqtt[-1], (11, C.GET_MAP_V1))
-        await self.link._push_still()
-        self.assertEqual(self.link._call.await_count, 3)
+        self.link._call.assert_awaited_once()
+        self.assertNotIn("camera_jpeg_b64", self.link._call.call_args.args[-1])
 
-    async def test_failed_answer_upload_releases_only_that_peer(self):
+    async def test_revocation_at_paced_start_blocks_dispatch(self):
         cam = self.camera()
-        self.camera_ready(cam)
-        pc = await self.stream.answer("a")
-        self.link._call.side_effect = OSError()
-        with self.assertRaises(OSError):
-            await self.link._answer({"id": 1, "sdp": "b"})
-        self.assertEqual(list(self.stream.peers), [pc])
-        self.assertEqual(cam.subscribers, 1)
-        await self.stream.close()
-        self.assertEqual(cam.subscribers, 0)
-        self.assertTrue(cam.is_open)
+        await self.r.map()
+        attempt = self.approved()
+
+        async def revoke(delay):
+            await self.clock.sleep(delay)
+            attempt.stop()
+
+        self.r.cloud.sleep = revoke
+        with self.assertRaises(RuntimeError):
+            await self.r.open_remote(attempt)
+        self.assertEqual(self.mqtt, [(0, C.GET_MAP_V1)])
+        self.assertFalse(cam._started)
+
+    async def test_lease_denied_at_last_local_dispatch(self):
+        cam = self.v1_camera()
+        attempt = self.approved()
+        self.link._call.side_effect = [dict(phase="answered", lease_ms=8000), dict(phase="off")]
+        with self.assertRaises(RuntimeError):
+            await self.r.open_remote(attempt)
+        self.assertFalse(cam._started)
+        self.assertEqual(self.local_camera_calls, [])
+        self.assertEqual(self.mqtt, [])
 
     async def test_manager_paces_discovery_before_traits_are_ready(self):
         from roborock.devices.cache import CacheData
@@ -696,37 +709,29 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         finally:
             await manager.close()
 
-    async def test_poll_and_map_can_hang_without_delaying_status_or_answers(self):
-        cam = self.camera()
-        self.camera_ready(cam)
-        await self.r.ensure_camera()
-        self.link.viewer_at = self.clock()
-        polling, uploading = asyncio.Event(), asyncio.Event()
-        answered, status = asyncio.Event(), asyncio.Event()
+    async def test_held_map_does_not_delay_status_or_lease(self):
+        attempt = self.approved()
+        uploading = asyncio.Event()
+        status = asyncio.Event()
 
-        async def request(method, path, body=None):
-            if method == "GET":
-                polling.set()
-                await asyncio.Event().wait()
-            elif "map_png_b64" in body:
+        async def request(method, path, body):
+            if "map_png_b64" in body:
                 uploading.set()
                 await asyncio.Event().wait()
             elif "status" in body:
                 status.set()
-            elif path == "/helper/answer":
-                answered.set()
+            elif path == "/v2/helper/lease":
+                return {"phase": "live", "lease_ms": 8000}
             return {}
 
         self.link._call = request
-        self.link._loops = [asyncio.create_task(self.link._run()), asyncio.create_task(self.link._publish())]
         try:
-            await asyncio.wait_for(asyncio.gather(polling.wait(), uploading.wait()), 1)
-            self.link._schedule("offer", self.link._answer, {"id": 1, "sdp": "a"})
-            await asyncio.wait_for(asyncio.gather(status.wait(), answered.wait()), 1)
+            self.link._push()
+            await asyncio.wait_for(asyncio.gather(status.wait(), uploading.wait(), attempt.validate()), 1)
+            self.assertEqual(attempt.phase, "live")
             self.assertNotIn("map", self.link._sent)
         finally:
             await self.link.close()
-            await self.stream.close()
         self.assertFalse(self.link._work)
 
     async def test_manual_mode_ends_before_fresh_target_lookup(self):
@@ -745,7 +750,7 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.viewer._map_png, b"map")
         self.assertEqual(self.link._sent["map"], 0)
 
-    async def test_still_uses_each_received_frame_at_most_once(self):
+    async def test_local_jpeg_is_never_published(self):
         from PIL import Image
 
         cam = self.camera()
@@ -755,10 +760,10 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(cam.latest_jpeg())
         await frames.put(NS(to_image=lambda: Image.new("RGB", (2, 2))))
         await asyncio.wait_for(cam._got_frame.wait(), 1)
-        await self.link._push_still()
-        encoded = self.link._call.call_args.args[-1]["camera_jpeg_b64"]
-        self.assertTrue(base64.b64decode(encoded).startswith(b"\xff\xd8"))
-        await self.link._push_still()
-        self.link._call.assert_awaited_once()
+        self.assertTrue(cam.latest_jpeg().startswith(b"\xff\xd8"))
+        self.link._push()
+        await asyncio.gather(*self.link._work.values())
+        for call in self.link._call.await_args_list:
+            self.assertNotIn("camera_jpeg_b64", call.args[-1])
         await cam.close_local()
         self.assertIsNone(cam.latest_jpeg())

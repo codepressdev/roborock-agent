@@ -2,7 +2,7 @@
 
 The CLI (or the Roborock Live waker, `roborock-agent serve`) starts it on first use. It listens on a Unix socket in
 config.RUN_DIR, answers one JSON request per connection, and exits after IDLE_EXIT_S seconds with no requests, no
-local viewer and the Roborock Live App closed.
+local viewer and no active remote viewing attempt.
 """
 
 from __future__ import annotations

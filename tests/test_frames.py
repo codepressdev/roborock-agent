@@ -67,13 +67,18 @@ class Vision(unittest.IsolatedAsyncioTestCase):
     def wire(self):
         return [call.args[0] for call in self.send.await_args_list]
 
+    def subscribed_track(self):
+        track = stream.RobotVideoTrack(self.r, NS(check=Mock(), stop=Mock()))
+        track.queue = self.cam.subscribe(remote=True)
+        return track
+
     async def test_arrivals_cadence_and_peers(self):
         for fps in (10, 12):
             self.h.end()
             cam = self.cam
             q = asyncio.Queue()
             cam._reader = asyncio.create_task(cam._read(NS(recv=q.get)))
-            local, remote = stream.RobotVideoTrack(self.r), stream.RobotVideoTrack(self.r)
+            local, remote = self.subscribed_track(), self.subscribed_track()
             start = self.now
             last = []
             ticks = []
@@ -225,7 +230,7 @@ class Vision(unittest.IsolatedAsyncioTestCase):
 
     async def test_idle_off_expiry_and_stall(self):
         await self.observe()
-        viewer = stream.RobotVideoTrack(self.r)
+        viewer = self.subscribed_track()
         for _ in range(4):
             await self.advance(30)
             self.cam.last_used = self.now

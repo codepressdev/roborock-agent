@@ -13,9 +13,10 @@ import io
 import json
 import logging
 import math
+import secrets
 import time
 from collections import Counter, deque
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -86,12 +87,14 @@ class Camera:
         self._got_frame = asyncio.Event()
         self._started = False
         self.can_stop = None
+        self.starting_for = None
         self.last_used = 0.0
         self.history = History()
         self.frame_no = 0
         self.last_frame_at = 0.0
         self._jpeg_cache: tuple[int, bytes] | None = None
         self._subscribers: set[asyncio.Queue] = set()
+        self._remote_queues: set[asyncio.Queue] = set()
 
     @property
     def local(self) -> bool:
@@ -103,14 +106,17 @@ class Camera:
         connected = self._channel and self._channel.is_local_connected
         self._trait = self._local_trait if connected else self._mqtt_trait
 
-    def subscribe(self) -> asyncio.Queue:
+    def subscribe(self, *, remote=False) -> asyncio.Queue:
         """The newest frame only. Explicit camera-off replaces it with None."""
         q: asyncio.Queue = asyncio.Queue(maxsize=1)
         self._subscribers.add(q)
+        if remote:
+            self._remote_queues.add(q)
         return q
 
     def unsubscribe(self, q: asyncio.Queue) -> None:
         self._subscribers.discard(q)
+        self._remote_queues.discard(q)
 
     def disconnect_viewers(self) -> None:
         for q in self._subscribers:
@@ -118,6 +124,11 @@ class Camera:
                 q.get_nowait()
             q.put_nowait(None)
         self._subscribers.clear()
+        self._remote_queues.clear()
+
+    @property
+    def local_subscribers(self) -> int:
+        return len(self._subscribers) - len(self._remote_queues)
 
     @property
     def subscribers(self) -> int:
@@ -139,6 +150,10 @@ class Camera:
         await self._trait.start_preview(client_id=_mqtt_client_id(), password=_read_pattern())
         self._started = True
         try:
+            # Cancellation cannot recall an in-flight start. Keep its acknowledgement
+            # for cleanup, but do not start signaling for a revoked request.
+            if self.starting_for:
+                self.starting_for.check()
             from aiortc.mediastreams import AudioStreamTrack
             from roborock.protocols.camera_signaling import decode_ice_candidates
 
@@ -155,7 +170,7 @@ class Camera:
 
             @pc.on("track")
             def on_track(track):  # noqa: ANN001
-                if track.kind == "video":
+                if self._pc is pc and track.kind == "video":
                     self._reader = asyncio.create_task(self._read(track))
 
             await pc.setLocalDescription(await pc.createOffer())
@@ -302,6 +317,10 @@ class Robot:
         self._idle_task: asyncio.Task | None = None
         self._camera_lock = asyncio.Lock()
         self.camera_generation = 0
+        self.remote_generation = secrets.token_hex(32)
+        self.remote = None
+        self._remote_owner = None
+        self._off_pending = 0
         self._offer_history_known = True
         try:
             offers = config.read_camera_off(RUN_DIR)
@@ -345,6 +364,7 @@ class Robot:
 
     async def close(self) -> None:
         self._closing = True
+        self._revoke_remote()
         self.end_observation()
         self._interrupt_moves()
         tasks = [t for t in (self._idle_task, self._startup, self._watch_task, self._map_task) if t]
@@ -391,6 +411,14 @@ class Robot:
             if self.job_running() or time.monotonic() - self._job_checked >= JOB_CHECK_S:
                 return False
             if op == C.STOP_CAMERA_PREVIEW and self.camera.can_stop and not self.camera.can_stop():
+                return False
+        # Both paced transports pass through here immediately before dispatch.
+        remote = self.camera and self.camera.starting_for
+        if remote and (op in (C.START_CAMERA_PREVIEW, C.GET_TURN_SERVER) or signaling):
+            remote.check()
+            if op == C.START_CAMERA_PREVIEW:
+                await remote.validate()
+            if not self._stationary():
                 return False
         if op in (C.GET_MAP_V1, C.GET_ROOM_MAPPING):
             return not self._starting()
@@ -448,9 +476,9 @@ class Robot:
             if not cam or self._starting() or self.cloud.retry_s:
                 continue
             try:
-                if not self.camera_suppressed and cam.subscribers and self.camera_stalled():
+                if not self.camera_suppressed and cam.local_subscribers and self.camera_stalled():
                     await self.ensure_camera()
-                elif (self.camera_suppressed or not cam.subscribers) and cam._started and (
+                elif not cam.subscribers and cam._started and (
                     not cam.is_open or time.monotonic() - cam.last_used > CAMERA_IDLE_S
                 ):
                     await self.close_camera(idle=True)
@@ -543,9 +571,9 @@ class Robot:
         if not self.snapshot or now - self.snapshot.captured >= MAP_INTERVAL_S:
             if self.cloud.retry_s or now < self._map_retry:
                 return None
-            if self.camera and not self.camera_suppressed and (self._starting() or not self.snapshot):
+            if self._starting():
                 try:
-                    await self.ensure_camera()
+                    await asyncio.shield(self._startup)
                 except Exception:
                     LOG.info("camera unavailable, continuing map refresh")
             self.cloud.check()
@@ -915,11 +943,11 @@ class Robot:
         return png, cov
 
     # ---- camera ----------------------------------------------------------
-    def claim_offer(self, offer_id: str | int, generation: int) -> bool:
-        """Consume an ID before any await, including offers from a poll spanning off."""
+    def claim_offer(self, challenge: str, generation: int) -> bool:
+        """Consume a challenge before requesting its one-time grant."""
         if not self._offer_history_known:
             raise RuntimeError("Cannot verify video request.")
-        digest = hashlib.sha256(str(offer_id).encode()).hexdigest()
+        digest = hashlib.sha256(challenge.encode()).hexdigest()
         if digest in self._offers:
             return False
         self._offers.append(digest)
@@ -930,11 +958,80 @@ class Robot:
     def camera_current(self, generation: int) -> bool:
         return not self._closing and not self.camera_suppressed and generation == self.camera_generation
 
-    @asynccontextmanager
-    async def camera_publication(self, generation: int):
-        """Finish an upload before acknowledging off, or discard it if off won."""
+    @property
+    def remote_available(self):
+        return not self._closing and not self._off_pending
+
+    def _revoke_remote(self):
+        self.remote_generation = secrets.token_hex(32)
+        if self.remote:
+            self.remote.stop()
+
+    async def open_remote(self, attempt):
+        """Join a healthy local preview or start one, at most once for this sender."""
+        attempt.check()
+        if attempt.used or not attempt.answered.is_set():
+            raise RuntimeError("No fresh grant.")
+        attempt.used = True
+        if self._starting():
+            await asyncio.shield(self._startup)
+        attempt.check()
+        self.cloud.check()
+        self._startup = asyncio.create_task(self._start_remote(attempt))
+        self._startup.add_done_callback(_observe)
+        await asyncio.shield(self._startup)
+        attempt.check()
+
+    async def _start_remote(self, attempt):
         async with self._camera_lock:
-            yield self.camera_current(generation)
+            attempt.check()
+            cam = self.camera
+            if not cam._started:
+                cam.select_transport()
+            await self._guard()
+            await attempt.validate()
+            if not self._stationary():
+                raise RuntimeError("Camera unavailable.")
+            if cam._started:
+                # A remote request cannot cycle a stalled or deferred local preview.
+                if self.camera_stalled():
+                    raise RuntimeError("Preview unavailable.")
+                return
+            self._remote_owner = cam.starting_for = attempt
+            try:
+                try:
+                    async with asyncio.timeout(45):
+                        await cam.open()
+                finally:
+                    cam.starting_for = None
+                await attempt.validate()
+                if not self._stationary() or not cam.is_open:
+                    raise RuntimeError("Camera unavailable.")
+            except BaseException:
+                attempt.stop("unavailable")
+                await cam.close_local()
+                await self._cleanup_preview()
+                self._remote_owner = None
+                if cam.local:
+                    cam._retry_at = time.monotonic() + CAMERA_RETRY_S
+                raise
+
+    async def release_remote(self, attempt):
+        if self._remote_owner is not attempt:
+            return
+        cam = self.camera
+        if cam.starting_for is attempt and cam._started:
+            # End an acknowledged setup even if the peer is waiting for its first frame.
+            self._startup.cancel()
+        async with self._camera_lock:
+            if self._remote_owner is not attempt:
+                return
+            self._remote_owner = None
+            if cam.local_subscribers:
+                return
+            # Stop delivery even if a job or a lost transport defers physical cleanup.
+            await cam.close_local()
+            await self._cleanup_preview()
 
     def end_observation(self):
         self._observation_epoch += 1
@@ -1122,20 +1219,31 @@ class Robot:
         if self.camera_suppressed and not explicit:
             raise RuntimeError("Camera is off.")
         if not self._starting() and self._camera_lock.locked():
-            # A close or still upload is in progress. Waiting for it isn't a
-            # camera startup and shouldn't prevent map reads.
+            # A pending close should not prevent map reads.
             async with self._camera_lock:
                 if self._closing or generation != self.camera_generation:
                     raise RuntimeError("Camera request expired.")
-        if not self._starting() and (self.camera_suppressed or self.camera_stalled()):
+        if not self._starting() and self.camera_stalled():
             self.cloud.check()
             self._startup = asyncio.create_task(self._start_camera(generation))
             self._startup.add_done_callback(_observe)
         if self._starting():
             await asyncio.shield(self._startup)
-        if not self.camera_current(generation):
+        if self._closing or generation != self.camera_generation or not self.camera.is_open:
             raise RuntimeError("Camera closed during setup.")
+        if self.camera_suppressed:
+            if not explicit or not self._remote_owner or self.job_running():
+                raise RuntimeError("Camera is off.")
+            self._resume_local()
+        # A successful local request takes responsibility for keeping this preview warm.
+        self._remote_owner = None
         self.camera.last_used = time.monotonic()
+
+    def _resume_local(self):
+        config.clear_camera_off(RUN_DIR)
+        self.camera_suppressed = False
+        self._offer_history_known = True
+        self._revoke_remote()
 
     async def _start_camera(self, generation: int) -> None:
         async with self._camera_lock:
@@ -1154,6 +1262,7 @@ class Robot:
                     if not self.camera_stalled():
                         return
                     raise
+                self._remote_owner = None
                 await cam.close_local()
             cam.select_transport()
             await self._guard()
@@ -1163,9 +1272,7 @@ class Robot:
                 if self.camera_suppressed:
                     if self.job_running() or self._closing or not cam.is_open:
                         raise RuntimeError("Camera cannot resume.")
-                    config.clear_camera_off(RUN_DIR)
-                    self.camera_suppressed = False
-                    self._offer_history_known = True
+                    self._resume_local()
             except BaseException:
                 if self.camera_suppressed:
                     await cam.close_local()
@@ -1176,14 +1283,25 @@ class Robot:
                 raise
 
     async def close_camera(self, *, idle: bool = False) -> None:
+        if idle:
+            return await self._close_camera(idle=True)
+        # Invalidate outstanding polls and shielded setup before waiting for the lock.
+        self._off_pending += 1
+        self._revoke_remote()
+        try:
+            await self._close_camera(idle=False)
+        finally:
+            self._off_pending -= 1
+
+    async def _close_camera(self, *, idle: bool) -> None:
         async with self._camera_lock:
             cam = self.camera
             if cam and cam._started:
                 await self._guard()
 
                 def unused():
-                    return self.camera_suppressed or (not cam.subscribers and (
-                        not cam.is_open or time.monotonic() - cam.last_used > CAMERA_IDLE_S))
+                    return not cam.subscribers and (
+                        not cam.is_open or time.monotonic() - cam.last_used > CAMERA_IDLE_S)
 
                 if idle and not unused():
                     return
@@ -1203,6 +1321,7 @@ class Robot:
                     cam.disconnect_viewers()
                     await cam.close_local()
             finally:
+                self._remote_owner = None
                 self.camera_generation += 1
                 self._startup = None  # queued starts will fail their generation check under the lock
                 config.write_camera_off(RUN_DIR, list(self._offers))

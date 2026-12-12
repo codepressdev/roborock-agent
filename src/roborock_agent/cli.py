@@ -213,7 +213,7 @@ def _main() -> None:
     s = sub.add_parser("cloud", help="set up Roborock Live (the CodePress App): show or save its address and token")
     s.add_argument("--url", help="the App backend's external access URL, ending in /proxy")
     s.add_argument("--token-stdin", action="store_true", help="read the external access token from stdin")
-    sub.add_parser("serve", help="the waker: start the helper whenever Roborock Live is opened (runs until stopped)")
+    sub.add_parser("serve", help="the waker: start the helper for pending remote video requests (runs until stopped)")
     s = sub.add_parser("service", help="run the waker at login: install | uninstall | status")
     s.add_argument("action", choices=["install", "uninstall", "status"])
 
