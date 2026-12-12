@@ -73,6 +73,7 @@ def diagnose(event, box, hit):
         "registration",
         "ambiguous",
         "class_change",
+        "liquid_hold",
     ):
         loss = reason
     elif not event["target"] or not overlap(event["target"], box):

@@ -281,9 +281,14 @@ class Matcher:
         raw = classify(image, rows, self.model) if self.model else None
         return self.associate(image, rows, raw)
 
-    def associate(self, image, rows, raw):
-        """Rank and track already scored proposals in causal order."""
-        best, reason = rank(rows, self.scale, self.model, self.ref)
+    def associate(self, image, rows, raw, ranked=None):
+        """Rank and track already scored proposals in causal order.
+
+        `ranked` is an already computed rank(rows, ...) result, for timing only.
+        """
+        if ranked is None:
+            ranked = rank(rows, self.scale, self.model, self.ref)
+        best, reason = ranked
         mode = None
         if best and raw:
             active = tuple(k for k, v in raw["peaks"].items() if v["positive"])

@@ -5,6 +5,7 @@ import time
 from collections import Counter
 
 import family_pack
+import fresh_real
 import guidance_replay
 import guidance_score as score
 import hazards
@@ -13,6 +14,7 @@ import review_labels
 import review_packet as audit
 import target_compare as compare
 import target_metrics
+import train_debris
 from fresh_match import TimedMatcher
 from localio import MB, NS, STEP, cv, decode, np, regular
 from review_packet import WINDOWS, checked, read, require
@@ -79,16 +81,20 @@ def sequence(rows, window, numbers, version, matcher, detector, skip):
                     width=shape[1],
                     height=shape[0],
                 )
+                watch = fresh_real.Watch(costs, CLOCK)
                 try:
                     result = guidance_replay.observe(
-                        image, sample, matcher, detector, prior
+                        image, sample, matcher, detector, prior, watch
                     )
                     if result["floor"]["model_problem"]:
                         invalid = "failure"
                 except (cv.error, ValueError, ArithmeticError):
                     invalid = "failure"
                 costs.update(matcher.costs)
-                costs["hazard"] = CLOCK() - decoded - sum(matcher.costs.values())
+                spent = sum(
+                    matcher.costs.get(k, 0) for k in ("proposal", "scoring", "tracking")
+                )
+                costs["hazard"] = CLOCK() - decoded - spent
         last_tick, last_receipt = tick, receipt
         previous = frame.id if frame else None
         elapsed = CLOCK() - begin
@@ -97,6 +103,12 @@ def sequence(rows, window, numbers, version, matcher, detector, skip):
         age = ready - receipt if frame else None
         if not invalid and age > replay.MAX_AGE:
             invalid = "expired"
+        # Diagnostic only: the decision computed before expiry was applied.
+        pre = (
+            dict(target=result["target"], track=result["track"])
+            if invalid == "expired"
+            else None
+        )
         if invalid:
             matcher.reset()
             result.update(
@@ -118,6 +130,7 @@ def sequence(rows, window, numbers, version, matcher, detector, skip):
             method=score.PRIMARY,
             motion_authorized=False,
             invalid=invalid,
+            pre_expiry=pre,
             processing_ns=elapsed,
             backlog_ns=backlog,
             decision_ns=ready,
@@ -215,6 +228,7 @@ def run_window(
     labs,
     audit_dir,
     labels,
+    probe=None,
 ):
     numbers = {
         i * STEP: n
@@ -222,10 +236,17 @@ def run_window(
             (i for clip in plan["windows"][window]["clips"] for i in clip), 1
         )
     }
+    setup = CLOCK()
     cv.setRNGSeed(SEED)
-    matcher = TimedMatcher(arm, model, ref)
+    if fresh_real.is_detector(model):
+        matcher = fresh_real.DetectorMatcher(model, ref)
+    else:
+        matcher = TimedMatcher(arm, model, ref)
     network = hazards.Detector(detector)
     require(network.problem is None)
+    if probe is not None:
+        threads = fresh_real.single_thread()
+    startup = CLOCK() - setup
     rows = compare.frame_rows(paths, set(excluded), window, selected)
     begin = CLOCK()
     try:
@@ -252,6 +273,30 @@ def run_window(
         compare.comparators(paths, window, selected),
     )
     table["timing"] = timing(events, elapsed)
+    if probe is not None:
+        probe.update(
+            startup_ns=startup,
+            threads=threads,
+            labs=labs,
+            events=[
+                {
+                    k: e[k]
+                    for k in (
+                        "tick_ns",
+                        "invalid",
+                        "reason",
+                        "target",
+                        "track",
+                        "floor",
+                        "pre_expiry",
+                        "age_ns",
+                        "costs",
+                        "motion_authorized",
+                    )
+                }
+                for e in events[int(start > 0) :]
+            ],
+        )
     return (
         table,
         [{k: e[k] for k in ("costs", "invalid", "backlog_ns")} for e in events],
@@ -259,7 +304,10 @@ def run_window(
     )
 
 
-def run(root, args, arms):
+def run(root, args, arms, real=None):
+    """`real` is the real-1 arm status. Then every run also gets a real-1 entry."""
+    if real is not None:
+        fresh_real.single_thread()
     original = checked(args.audit_inputs or args.inputs)
     audit_dir = checked(args.audit)
     labels = {w: getattr(args, w + "_labels") for w in WINDOWS}
@@ -299,10 +347,13 @@ def run(root, args, arms):
         with regular(paths["photo"], 16 * MB) as f:
             ref = Reference.build(decode(f.read(), 16 * MB), crop)
         runs = []
+        entries = []
         partials = {}
         order = [(k, skip) for k in arms for skip in (False, True)]
         for repeat, pairs in enumerate((order, reversed(order)), 1):
             for arm, skip in pairs:
+                probes = {w: {} for w in WINDOWS} if real is not None else {}
+                extra = {w: {"probe": probes[w]} for w in probes}
                 measurements = {
                     w: run_window(
                         paths,
@@ -319,6 +370,7 @@ def run(root, args, arms):
                         labs,
                         audit_dir,
                         labels[w],
+                        **extra.get(w, {}),
                     )
                     for w in WINDOWS
                 }
@@ -339,8 +391,16 @@ def run(root, args, arms):
                         gates=score.gates(tables),
                     )
                 )
+                if fresh_real.is_detector(arms[arm]):
+                    runs[-1]["version"] = fresh_real.VERSION
                 path = root / f"partial-{len(runs):02}.json"
                 partials[path] = family_pack.save_manifest(path, runs[-1])
+                if real is not None:
+                    entries.append(
+                        fresh_real.summarize(runs[-1], probes, train_debris.rss())
+                    )
+                    path = root / f"partial-{len(runs):02}-real.json"
+                    partials[path] = family_pack.save_manifest(path, entries[-1])
         for path, digest in partials.items():
             family_pack.read(path, digest)
         require(lock == freeze())
@@ -353,7 +413,7 @@ def run(root, args, arms):
             and r["repeat"] == item["repeat"]
         )
         item["vs_sequential23"] = improvement(item, baseline)
-    return dict(
+    result = dict(
         selections=len(selected),
         eligible=878,
         substitutions=5,
@@ -361,6 +421,21 @@ def run(root, args, arms):
         pre_window=1,
         runs=runs,
     )
+    if real is not None:
+        for item, entry in zip(runs, entries, strict=True):
+            entry["vs_sequential23"] = item["vs_sequential23"]
+        result["real"] = dict(
+            version=fresh_real.VERSION,
+            limit_ms=replay.MAX_AGE / 1e6,
+            threads=dict(setting=fresh_real.THREADS, opencl=False),
+            arms=real,
+            outcomes=list(fresh_real.OUTCOMES),
+            stages=[*fresh_real.STAGES, "total"],
+            caveats=fresh_real.CAVEATS,
+            motion_authorized=False,
+            runs=entries,
+        )
+    return result
 
 
 def improvement(item, baseline):

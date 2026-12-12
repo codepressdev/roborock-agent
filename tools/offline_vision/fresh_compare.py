@@ -8,6 +8,7 @@ import debris_model as dm
 import family_pack
 import floor_policy
 import fresh_match
+import fresh_real
 import fresh_pack
 import fresh_replay
 import generate_family
@@ -21,7 +22,13 @@ from review_packet import require
 VERSION = "fresh-1"
 
 
+def detector_runs(args):
+    return getattr(args, "detector_run", None)
+
+
 def inputs(args):
+    if detector_runs(args):
+        fresh_real.single_thread()
     info, _ = generate_family.open_plan(args.plan, args.plan_pin)
     lock = dict(
         version=VERSION,
@@ -92,16 +99,28 @@ def run(args):
                     model.forests, floor_policy.THRESHOLDS
                 )
         thresholds = {k: m.thresholds if m else (0.60,) for k, m in arms.items()}
-        settings_pin = family_pack.save_manifest(
-            root / "settings.json", dict(lock, thresholds=thresholds)
-        )
+        settings = dict(lock, thresholds=thresholds)
+        real = None
+        if detector_runs(args):
+            detectors, real = fresh_real.load(args.detector_run)
+            arms = {**arms, **detectors}
+            pins = {name: pin for name, _, pin in args.detector_run}
+            settings.update(detector_runs=pins, real=real)
+        settings_pin = family_pack.save_manifest(root / "settings.json", settings)
         if args.command == "qa":
             result = fresh_pack.qa(root, args.plan, args.plan_pin)
         elif args.command == "pack":
             result = fresh_pack.run(args, info, arms)
         else:
-            result = fresh_replay.run(root, args, arms)
+            result = fresh_replay.run(root, args, arms, real)
         require(inputs(args)[1] == lock)
+        if real is not None:
+            # Reload every detector to verify its pin after the run.
+            again = fresh_real.load(args.detector_run)[1]
+            require(
+                {k: v["status"] for k, v in again.items()}
+                == {k: v["status"] for k, v in real.items()}
+            )
         family_pack.read(root / "settings.json", settings_pin)
         excluded = Counter(
             p["split"]
@@ -146,6 +165,13 @@ def main():
                 sub.add_argument(
                     "--" + key, type=Path, required=key in ("audit", "inputs")
                 )
+            sub.add_argument(
+                "--detector-run",
+                type=fresh_real.spec,
+                action="append",
+                metavar="NAME=PATH:PIN",
+                help="real-1 arm: " + ", ".join(fresh_real.NAMES),
+            )
     return run(parser.parse_args())
 
 
