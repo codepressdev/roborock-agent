@@ -407,6 +407,25 @@ class ZeroShot(unittest.TestCase):
                         self.assertTrue(0 <= box[1] < box[3] <= img.shape[0])
                 self.assertGreater(total, 0, name)
 
+    def test_real_eval_loads_zero_shot_arms(self):
+        import real_eval
+
+        items, regs = [], []
+        for name, (weight, data, path) in self.models.items():
+            pin = detector_weights.sha256(data)
+            regs.append(registered(weight, data, sha=None if name == "yolox_nano" else pin))
+            items.append([f"zs_{name}", name, str(path), pin] if name == "yolox_nano"
+                         else [f"zs_{name}", name, str(path)])
+        with contextlib.ExitStack() as stack:
+            for r in regs:
+                stack.enter_context(r)
+            arms = real_eval.detector_arms(types.SimpleNamespace(finetuned=None, zero_shot=items))
+        self.assertEqual(sorted(arms), ["zs_nanodet", "zs_yolox_nano", "zs_yolox_s"])
+        for arm in arms.values():
+            for img in onnx_detector.fixtures()[:3]:
+                rows, _, _ = arm(img)
+                self.assertTrue(all(c == "object" for c, _, _ in rows))
+
     def test_pins_required_and_checked(self):
         weight, data, path = self.models["yolox_nano"]
         with registered(weight, data):
@@ -611,6 +630,16 @@ class Training(unittest.TestCase):
                 self.assertTrue(0 <= box[0] < box[2] <= img.shape[1])
         with self.assertRaises(ValueError):
             onnx_detector.load(run, "0" * 64)
+
+        # The scorer from #40 drives this run through its own loader and checks.
+        import real_eval
+
+        arms = real_eval.detector_arms(
+            types.SimpleNamespace(finetuned=[["yolo_real", str(run), pin]], zero_shot=None)
+        )
+        for img in onnx_detector.fixtures():
+            rows, abstain, prior = arms["yolo_real"](img)
+            self.assertTrue(all(c in info["classes"] for c, _, _ in rows))
 
     def test_thresholds_ignore_test_rows(self):
         base = dataset("taco", n_test=0, seed=4)
