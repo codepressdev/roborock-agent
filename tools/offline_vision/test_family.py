@@ -10,7 +10,17 @@ from unittest.mock import patch
 import train_family
 from debris_model import digest
 from family_pack import check_records, directory, inspect_pack, save_manifest
-from generate_family import H, Renderer, W, blank, build, project, stream
+from generate_family import (
+    PHASES,
+    H,
+    Renderer,
+    W,
+    blank,
+    build,
+    project,
+    recipes,
+    stream,
+)
 from localio import cv, np, run_dir
 from train_family import targets
 
@@ -90,6 +100,47 @@ class Family(unittest.TestCase):
                     seed=1,
                 )
             )
+
+    def test_default_schedule(self):
+        rows, summary = inspect_pack(self.root, self.pin)
+        renderer = Renderer(self.root, rows)
+        for split, n in [("train", 40), ("tune", 5), ("test", 5)]:
+            self.assertEqual(summary[split]["accepted"], 4)
+            self.assertEqual(summary[split]["rejected"], 1)
+            self.assertEqual(summary[split]["families"]["sheet"], 1)
+            extra = 1640 if split == "train" else 0
+            schedule = [
+                p
+                for p in recipes(rows, split, renderer, extra, n)
+                if p["group"] != "native"
+            ]
+            self.assertEqual(len(schedule), 2000 if split == "train" else 45)
+            for j in range(n):
+                track = [p for p in schedule if p.get("track") == j]
+                self.assertEqual(
+                    tuple(p["phase"] for p in track if not p["twin"]), PHASES
+                )
+                self.assertEqual(len({(p["source"], p["donor"]) for p in track}), 1)
+                if split == "train":
+                    prefix = [p for p in schedule[:500] if p.get("track") == j]
+                    self.assertEqual(prefix, track if j < 10 else [])
+
+    def test_sheet_and_edit_counts(self):
+        self.rows[2]["parents"] = ["train0", "train1"]
+        self.rows[2]["sheet"] = "edit"
+        (self.root / "pack.json").unlink()
+        pin = save_manifest(self.root / "pack.json", self.doc)
+        rows, summary = inspect_pack(self.root, pin)
+        self.assertEqual(summary["train"]["accepted"], 3)
+        self.assertEqual(summary["train"]["edits"], 1)
+        self.assertEqual(summary["train"]["families"]["sheet"], 1)
+        data = cv.imencode(".png", np.zeros((H + 1, W, 3), np.uint8))[1].tobytes()
+        (self.root / "train0.png").write_bytes(data)
+        self.rows[0]["sha256"] = digest(data)
+        (self.root / "pack.json").unlink()
+        pin = save_manifest(self.root / "pack.json", self.doc)
+        with self.assertRaisesRegex(ValueError, "misaligned"):
+            inspect_pack(self.root, pin)
 
     def test_duplicates(self):
         data = (self.root / "train0.png").read_bytes()
