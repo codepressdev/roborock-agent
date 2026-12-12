@@ -14,16 +14,18 @@ import logging
 import math
 import time
 from collections import Counter
+from dataclasses import dataclass
 from typing import Any
 
 from roborock.data.containers import UserData
-from roborock.devices.device_manager import UserParams, create_device_manager
-from roborock.devices.file_cache import FileCache
-
 from roborock.data.v1.v1_clean_modes import CleanRoutes, VacuumModes, WaterModes
+from roborock.devices.device_manager import UserParams
+from roborock.devices.file_cache import FileCache
+from roborock.roborock_typing import RoborockCommand as C
 
 from . import mapviz
-from .config import AUTH_FILE, CACHE_FILE, CAMERA_FILE, NAMES_FILE
+from .config import AUTH_FILE, CACHE_FILE, CAMERA_FILE, NAMES_FILE, RUN_DIR
+from .transport import CloudBusy, Scheduler, device_manager
 
 LOG = logging.getLogger("roborock_agent")
 
@@ -32,9 +34,10 @@ MAX_TURN_DEG_S = 90.0
 MAX_MOVE_MS = 3000
 CAMERA_IDLE_S = 120
 CAMERA_STALL_S = 8
+MAP_INTERVAL_S = 60
 JOB_CHECK_S = 10
 JOB_COMMANDS = {"app_goto_target", "app_zoned_clean", "app_segment_clean", "app_spot", "app_charge", "app_start"}
-JOB_GRACE_S = 30  # a job counts as running this long after the last busy reading
+JOB_GRACE_S = 30  # allow time for a new job to appear in status
 _CLOCK_START = time.monotonic()
 DONE_STATES = {"idle", "charging", "charging_complete", "paused", "error", "charging_problem", "device_offline", "locked"}
 
@@ -59,6 +62,12 @@ def _trim_offer(sdp: str) -> str:
     return "\r\n".join(line for line in sdp.split("\r\n") if keep(line))
 
 
+def _observe(task: asyncio.Task) -> None:
+    # All waiters may have disconnected by the time a shared task fails.
+    if not task.cancelled():
+        task.exception()
+
+
 class Camera:
     """One WebRTC viewing session that keeps the newest video frame."""
 
@@ -69,7 +78,7 @@ class Camera:
         self._reader: asyncio.Task | None = None
         self._got_frame = asyncio.Event()
         self._started = False
-        self.opened_at = 0.0
+        self.can_stop = None
         self.last_used = 0.0
         self.frame_no = 0
         self.last_frame_at = 0.0
@@ -91,10 +100,15 @@ class Camera:
 
     @property
     def is_open(self) -> bool:
-        return self._pc is not None
+        return self._pc is not None and self._got_frame.is_set()
 
     async def open(self) -> None:
-        from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
+        from aiortc import (
+            RTCConfiguration,
+            RTCIceServer,
+            RTCPeerConnection,
+            RTCSessionDescription,
+        )
         from aiortc.sdp import candidate_from_sdp
 
         await self._trait.start_preview(client_id=_mqtt_client_id(), password=_read_pattern())
@@ -102,7 +116,6 @@ class Camera:
         try:
             from aiortc.mediastreams import AudioStreamTrack
             from roborock.protocols.camera_signaling import decode_ice_candidates
-            from roborock.roborock_typing import RoborockCommand as C
 
             turn = await self._trait.get_turn_server()
             servers = [RTCIceServer(urls="stun:stun.l.google.com:19302"),
@@ -122,18 +135,29 @@ class Camera:
             # The robot silently ignores large offers, so send only IPv4 candidates (no IPv6 or VPN addresses).
             await self._trait.send_sdp_offer(_trim_offer(pc.localDescription.sdp))
             answer = None
-            for _ in range(40):
+            for _ in range(10):
                 answer = await self._trait.get_sdp_answer()
                 if answer is not None:
                     break
-                await asyncio.sleep(0.3)
             if answer is None:
                 raise RuntimeError("The robot never answered the video request.")
             await pc.setRemoteDescription(RTCSessionDescription(sdp=answer.sdp, type=answer.type))
             channel = self._trait.rpc_channel
             seen: set[str] = set()
-            for _ in range(20):
-                raw = await channel.send_command(C.GET_DEVICE_ICE)
+            for _ in range(10):
+                if self._got_frame.is_set():
+                    break
+                try:
+                    raw = await channel.send_command(C.GET_DEVICE_ICE)
+                except CloudBusy:
+                    if not seen and not self._got_frame.is_set():
+                        raise
+                    # A late ICE timeout quiets MQTT, but media may already be on its way.
+                    break
+                except Exception:
+                    if self._got_frame.is_set():
+                        break
+                    raise
                 body = raw[0] if isinstance(raw, list) and raw and isinstance(raw[0], dict) else raw
                 cands = [] if isinstance(body, dict) and body.get("dev_ice") == "retry" else decode_ice_candidates(raw)
                 for cand in cands:
@@ -147,11 +171,10 @@ class Camera:
                     await pc.addIceCandidate(ice)
                 if self._got_frame.is_set():
                     break
-                await asyncio.sleep(0.5)
-            await asyncio.wait_for(self._got_frame.wait(), timeout=20)
-            self.last_used = self.opened_at = time.monotonic()
+            await asyncio.wait_for(self._got_frame.wait(), timeout=12)
+            self.last_used = time.monotonic()
         except BaseException:
-            await self.close()
+            await self.close_local()
             raise
 
     async def _read(self, track) -> None:  # noqa: ANN001
@@ -168,13 +191,11 @@ class Camera:
                     if q.full():
                         q.get_nowait()
                     q.put_nowait(frame)
-        except Exception as e:  # the track ends when the session closes
-            LOG.info("camera stream ended: %r", e)
+        except Exception:  # the track ends when the session closes
+            LOG.info("camera stream ended")
             return
 
     async def jpeg(self, max_width: int = 1280) -> bytes:
-        if not self.is_open:
-            await self.open()
         self.last_used = time.monotonic()
         await asyncio.sleep(0.3)  # let a fresh frame arrive after any movement
         img = self._latest.to_image()
@@ -195,21 +216,33 @@ class Camera:
         self._jpeg_cache = (self.frame_no, buf.getvalue())
         return self._jpeg_cache[1]
 
-    async def close(self) -> None:
+    async def close_local(self) -> None:
         if self._reader:
             self._reader.cancel()
+            await asyncio.gather(self._reader, return_exceptions=True)
             self._reader = None
-        if self._pc is not None:
-            await self._pc.close()
-            self._pc = None
-        if self._started:
-            self._started = False
-            try:
-                await self._trait.stop_preview()
-            except Exception as e:  # best effort
-                LOG.warning("stop_preview failed: %s", e)
+        pc, self._pc = self._pc, None
         self._got_frame.clear()
-        self._latest = None
+        self._latest = self._jpeg_cache = None
+        if pc:
+            await pc.close()
+
+    async def stop_preview(self, *, when=None) -> None:
+        self.can_stop = when
+        try:
+            await self._trait.stop_preview()
+            self._started = False
+        finally:
+            self.can_stop = None
+
+
+@dataclass
+class Snapshot:
+    data: Any
+    rooms: dict[int, dict[str, Any]]
+    captured: float
+    generation: int
+    png: bytes | None = None
 
 
 class Robot:
@@ -222,95 +255,126 @@ class Robot:
         self._seq = 0
         self._lock = asyncio.Lock()
         self._idle_task: asyncio.Task | None = None
-        self._job_until = 0.0  # monotonic time until which a cleaning job counts as running
-        self._job_checked = 0.0
+        self._camera_lock = asyncio.Lock()
+        self._startup: asyncio.Task | None = None
+        self._job_checked = float("-inf")
+        self._idle = False
+        self._job_until = 0.0
+        self._generation = 0
+        self._closing = False
+        self.cloud = Scheduler(RUN_DIR / "retry", self._eligible)
+        self.snapshot: Snapshot | None = None
+        self._map_task: asyncio.Task | None = None
+        self._watch_task: asyncio.Task | None = None
+        self._map_retry = 0.0
 
-    # ---- lifecycle -------------------------------------------------------
     async def start(self) -> None:
         auth = json.loads(AUTH_FILE.read_text())
         params = UserParams(username=auth["email"], user_data=UserData.from_dict(auth["user_data"]))
-        self._mgr = await create_device_manager(params, cache=FileCache(CACHE_FILE))
-        devices = await self._mgr.get_devices()
+        self._mgr = await device_manager(params, FileCache(CACHE_FILE), self.cloud)
+        devices = await self._mgr.discover_devices()
         if not devices:
-            raise RuntimeError("No Roborock robot found on this account.")
+            raise RuntimeError("No Roborock V1 vacuum found on this account.")
         self.dev = devices[0]
-        for _ in range(90):
-            if self.dev.is_connected:
-                break
-            await asyncio.sleep(0.5)
-        if not self.dev.is_connected:
-            raise RuntimeError("Could not connect to the robot.")
-        await asyncio.sleep(2)
+        # A connected socket can precede feature discovery (including the camera).
+        ready = asyncio.Event()
+        remove = self.dev.add_ready_callback(lambda _: ready.set())
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=45 + self.cloud.retry_s)
+        finally:
+            remove()
         self.v1 = self.dev.v1_properties
         if self.v1.camera is not None:
             self.camera = Camera(self.v1.camera)
         self._idle_task = asyncio.create_task(self._close_idle_camera())
 
     async def close(self) -> None:
-        if self._idle_task:
-            self._idle_task.cancel()
-        if self._rc_active:
-            await self._rc_end()
-        if self.camera:
-            await self.camera.close()
-        if self._mgr:
-            await self._mgr.close()
+        self._closing = True
+        tasks = [t for t in (self._idle_task, self._startup, self._watch_task, self._map_task) if t]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            if self.camera:
+                await self.camera.close_local()
+            if self._rc_active:
+                await self._rc_end()
+            if self.camera:
+                await self._cleanup_preview()
+        finally:
+            await self.cloud.close()
+            if self._mgr:
+                await self._mgr.close()
 
     def job_running(self) -> bool:
-        """True while the robot runs a job (cleaning, going somewhere, docking), from the last status read.
+        """Unknown state is unsafe. A busy reading never expires into permission."""
+        return (not self._idle or self._rc_active or time.monotonic() < self._job_until
+                or self.v1.status.state_name not in DONE_STATES)
 
-        The camera must not be switched on or off then: starting or stopping the robot's preview mid-job can make
-        it drop the job and resume as a whole-home clean.
-        """
-        return time.monotonic() < self._job_until
-
-    def note_state(self, state: str | None) -> None:
-        if state and state not in DONE_STATES:
-            self._job_until = time.monotonic() + JOB_GRACE_S
-        elif state:
-            self._job_until = 0.0
+    async def _eligible(self, op: str) -> bool:
+        # Checked at dispatch, even after a queue or spacing delay.
+        if op in (C.START_CAMERA_PREVIEW, C.STOP_CAMERA_PREVIEW):
+            if self.job_running():
+                return False
+            if self.dev and self.dev.is_local_connected and time.monotonic() - self._job_checked >= 1:
+                await self._refresh_job_state()
+            if op == C.STOP_CAMERA_PREVIEW and self.camera.can_stop and not self.camera.can_stop():
+                return False
+            return not self.job_running() and time.monotonic() - self._job_checked < JOB_CHECK_S
+        if op == C.GET_DEVICE_ICE:
+            return self.camera is not None and not self.camera.is_open
+        if op in (C.GET_MAP_V1, C.GET_ROOM_MAPPING):
+            return not self._starting()
+        return True
 
     async def _refresh_job_state(self) -> None:
-        if time.monotonic() - self._job_checked < JOB_CHECK_S:
-            return
-        self._job_checked = time.monotonic()
+        generation = self._generation
         try:
             await self.v1.status.refresh()
-            self.note_state(self.v1.status.state_name)
-        except Exception as e:  # keep the last known state; a lost read must not unlock the camera
-            LOG.info("status read failed: %s", e)
+        except BaseException:
+            self._idle = False
+            raise
+        if generation == self._generation:
+            self._job_checked = time.monotonic()
+            self._idle = self.v1.status.state_name in DONE_STATES
+
+    async def _guard(self) -> None:
+        self.cloud.check()
+        await self._refresh_job_state()
+        if self.job_running():
+            raise RuntimeError("The camera stays unchanged during a job or when robot state is unknown.")
+
+    async def _cleanup_preview(self) -> None:
+        if self.camera._started:
+            try:
+                await self._guard()
+                await self.camera.stop_preview()
+            except Exception:
+                LOG.info("preview cleanup deferred")
 
     async def _close_idle_camera(self) -> None:
-        """Turn the camera off when nobody used it for a while; restart it when live video stalls.
-
-        Neither happens while a job runs (see job_running): the camera then stays exactly as it is.
-        """
         while True:
             await asyncio.sleep(2)
             cam = self.camera
-            if not cam or not cam.is_open:
+            if not cam or self._starting() or self.cloud.retry_s:
                 continue
-            await self._refresh_job_state()
-            if self.job_running():
-                continue
-            now = time.monotonic()
-            if not cam.subscribers and now - cam.last_used > CAMERA_IDLE_S:
-                async with self._lock:
-                    await cam.close()
-            elif cam.subscribers and now - max(cam.last_frame_at, cam.opened_at) > CAMERA_STALL_S:
-                LOG.info("camera sent nothing for %ss while live video is on, restarting it", CAMERA_STALL_S)
-                try:
-                    async with self._lock:
-                        await cam.close()
-                        await cam.open()
-                except Exception as e:  # tried again on the next pass
-                    LOG.warning("camera restart failed: %s", e)
+            try:
+                if cam.subscribers and self.camera_stalled():
+                    await self.ensure_camera()
+                elif not cam.subscribers and cam._started and (
+                    not cam.is_open or time.monotonic() - cam.last_used > CAMERA_IDLE_S
+                ):
+                    await self.close_camera(idle=True)
+            except Exception:
+                LOG.info("camera change deferred")
 
     async def _send(self, command: str, params: Any = None) -> Any:
-        reply = await self.v1.command.send(command, params)
+        self._generation += 1
+        if command in JOB_COMMANDS or command == "app_rc_start":
+            self._idle = False
         if command in JOB_COMMANDS:
-            self.note_state("cleaning")  # hold the camera steady from the moment a job starts
-        return reply
+            self._job_until = time.monotonic() + JOB_GRACE_S
+        return await self.v1.command.send(command, params)
 
     # ---- rooms and names -------------------------------------------------
     def _aliases(self) -> dict[str, int]:
@@ -320,23 +384,23 @@ class Robot:
         return {k.strip().lower(): int(v) for k, v in data.get("aliases", {}).items()}
 
     async def rooms(self) -> dict[int, dict[str, Any]]:
-        await self.v1.rooms.refresh()
+        return (await self._fresh_map()).rooms
+
+    def _rooms(self, md) -> dict[int, dict[str, Any]]:
         app_names = {seg: r.name for seg, r in self.v1.rooms.room_map.items()}
         aliases: dict[int, list[str]] = {}
         for name, seg in self._aliases().items():
             aliases.setdefault(seg, []).append(name)
-        md = await self._map_data()
         out: dict[int, dict[str, Any]] = {}
         for seg in sorted(set(app_names) | set((md.rooms or {}).keys())):
             out[seg] = {"app_name": app_names.get(seg) or f"Unnamed area {seg}", "aliases": aliases.get(seg, [])}
         return out
 
-    async def resolve_room(self, name: str) -> int:
+    def resolve_room(self, name: str, rooms: dict[int, dict[str, Any]]) -> int:
         key = name.strip().lower()
-        aliases = self._aliases()
-        if key in aliases:
-            return aliases[key]
-        rooms = await self.rooms()
+        for seg, r in rooms.items():
+            if key in r["aliases"]:
+                return seg
         for seg, r in rooms.items():
             if r["app_name"].lower() == key:
                 return seg
@@ -347,25 +411,78 @@ class Robot:
         raise ValueError(f"No room called '{name}'. Rooms: {options}")
 
     # ---- map -------------------------------------------------------------
-    async def _map_data(self):  # noqa: ANN202
+    async def _read_map(self) -> Snapshot:
+        generation = self._generation
         await self.v1.map_content.refresh()
-        return self.v1.map_content.map_data
+        md = self.v1.map_content.map_data
+        if md is None:
+            raise RuntimeError("No current map available.")
+        captured = time.monotonic()
+        await self.v1.rooms.refresh()
+        self.snapshot = Snapshot(md, self._rooms(md), captured, generation)
+        return self.snapshot
+
+    async def _fresh_map(self) -> Snapshot:
+        """Explicit requests join a live read, never a completed one."""
+        self.cloud.check()
+        if self._starting():
+            raise RuntimeError("Map unavailable during camera setup.")
+        if not self._map_task or self._map_task.done():
+            self._map_task = asyncio.create_task(self._read_map())
+            self._map_task.add_done_callback(_observe)
+        return await asyncio.shield(self._map_task)
+
+    def _check_target(self, snapshot: Snapshot) -> None:
+        if snapshot.generation != self._generation or time.monotonic() - snapshot.captured > 15:
+            raise RuntimeError("Robot changed or map too old. Request a new map.")
+
+    async def watch_map(self) -> Snapshot | None:
+        if not self._watch_task or self._watch_task.done():
+            self._watch_task = asyncio.create_task(self._watch_map())
+            self._watch_task.add_done_callback(_observe)
+        return await asyncio.shield(self._watch_task)
+
+    async def _watch_map(self) -> Snapshot | None:
+        now = time.monotonic()
+        if not self.snapshot or now - self.snapshot.captured >= MAP_INTERVAL_S:
+            if self.cloud.retry_s or now < self._map_retry:
+                return None
+            if self.camera and (self._starting() or not self.snapshot):
+                try:
+                    await self.ensure_camera()
+                except Exception:
+                    LOG.info("camera unavailable, continuing map refresh")
+            self.cloud.check()
+            if not self.snapshot or time.monotonic() - self.snapshot.captured >= MAP_INTERVAL_S:
+                try:
+                    await self._fresh_map()
+                except Exception:
+                    self._map_retry = time.monotonic() + 10
+                    raise
+        snap = self.snapshot
+        if snap.png is None:
+            pos = snap.data.vacuum_position
+            marks = [(pos.x, pos.y, "robot")] if pos else []
+            snap.png = await asyncio.to_thread(mapviz.render, snap.data, snap.data.image.data,
+                                               marks=marks, grid_mm=2000)
+        return snap
 
     async def map(self, room: str | None = None, zone: list[float] | None = None,
                   marks: list[tuple[float, float, str]] | None = None) -> tuple[bytes, dict[str, Any]]:
         """Map picture with a labelled mm grid (optionally cropped to one room) plus positions and rooms."""
-        md = await self._map_data()
-        rooms = await self.rooms()
+        snap = await self._fresh_map()
+        md, rooms = snap.data, snap.rooms
         pos = md.vacuum_position
         crop = None
         if room:
-            seg = await self.resolve_room(room)
+            seg = self.resolve_room(room, rooms)
             r = md.rooms[seg]
             crop = (r.x0 - 600, r.y0 - 600, r.x1 + 600, r.y1 + 600)
         all_marks = list(marks or [])
         if pos:
             all_marks.append((pos.x, pos.y, "robot"))
-        png = mapviz.render(md, md.image.data, crop_mm=crop, zone=tuple(zone) if zone else None, marks=all_marks)
+        png = await asyncio.to_thread(mapviz.render, md, md.image.data, crop_mm=crop,
+                                      zone=tuple(zone) if zone else None, marks=all_marks)
         info = {
             "units": "millimetres; x grows across, y grows up the picture; heading in degrees",
             "robot": {"x": pos.x, "y": pos.y, "heading": pos.a} if pos else None,
@@ -426,11 +543,10 @@ class Robot:
 
     # ---- status ----------------------------------------------------------
     async def status(self) -> dict[str, Any]:
-        await self.v1.status.refresh()
+        await self._refresh_job_state()
         st = self.v1.status
-        md = await self._map_data()
-        pos = md.vacuum_position
-        rooms = await self.rooms()
+        snap = self.snapshot
+        pos = snap.data.vacuum_position if snap else None
 
         def name(cls: Any, v: Any) -> Any:
             if v is None:
@@ -449,7 +565,8 @@ class Robot:
             "manual_driving": self._rc_active,
             "camera_on": bool(self.camera and self.camera.is_open),
             "position": {"x": pos.x, "y": pos.y, "heading": pos.a} if pos else None,
-            "room": self._room_name(rooms, self._room_of(md, pos)) if pos else None,
+            "room": self._room_name(snap.rooms, self._room_of(snap.data, pos)) if pos else None,
+            **({"cloud_retry_s": seconds} if (seconds := self.cloud.retry_s) else {}),
         }
 
     async def wait(self, timeout_s: int = 900, poll_s: int = 5) -> dict[str, Any]:
@@ -458,9 +575,8 @@ class Robot:
         start = time.monotonic()
         last = None
         while time.monotonic() - start < timeout_s:
-            await self.v1.status.refresh()
+            await self._refresh_job_state()
             last = self.v1.status.state_name or ""
-            self.note_state(last)
             if last not in DONE_STATES:
                 busy_seen = True
             elif busy_seen or time.monotonic() - start > 20:
@@ -493,12 +609,27 @@ class Robot:
             await self._rc_end()
             await asyncio.sleep(0.5)
 
-    async def go_to(self, room: str | None = None, x: int | None = None, y: int | None = None) -> dict[str, Any]:
+    async def _target_map(self) -> Snapshot:
+        # Leave manual mode before reading coordinates. Release the controls
+        # during the read and reject the result if another command intervenes.
         async with self._lock:
             await self._end_manual()
-            if room:
-                seg = await self.resolve_room(room)
-                x, y = self._room_target(await self._map_data(), seg)
+            generation = self._generation
+        snap = await self._fresh_map()
+        if generation != snap.generation:
+            raise RuntimeError("Robot changed during map lookup.")
+        return snap
+
+    async def go_to(self, room: str | None = None, x: int | None = None, y: int | None = None) -> dict[str, Any]:
+        snap = await self._target_map() if room else None
+        if snap:
+            seg = self.resolve_room(room, snap.rooms)
+            x, y = await asyncio.to_thread(self._room_target, snap.data, seg)
+        async with self._lock:
+            if snap:
+                self._check_target(snap)
+            else:
+                await self._end_manual()
             if x is None or y is None:
                 raise ValueError("Give a room name, or both x and y.")
             result = await self._send("app_goto_target", [int(x), int(y)])
@@ -539,28 +670,35 @@ class Robot:
 
     # ---- cleaning --------------------------------------------------------
     async def clean_room(self, room: str, repeats: int = 1) -> dict[str, Any]:
+        snap = await self._target_map()
         async with self._lock:
-            await self._end_manual()
-            seg = await self.resolve_room(room)
+            self._check_target(snap)
+            seg = self.resolve_room(room, snap.rooms)
             await self._send("app_segment_clean", [{"segments": [seg], "repeat": max(1, min(3, repeats))}])
             return {"cleaning_room": seg}
 
-    async def clean_zone(self, x0: float, y0: float, x1: float, y1: float, repeats: int = 1) -> dict[str, Any]:
+    async def clean_zone(self, x0: float, y0: float, x1: float, y1: float, repeats: int = 1,
+                         *, snapshot: Snapshot | None = None) -> dict[str, Any]:
         xa, xb = sorted((int(x0), int(x1)))
         ya, yb = sorted((int(y0), int(y1)))
         if xb - xa < 300 or yb - ya < 300:
             raise ValueError("A zone must be at least 300 mm on each side.")
         async with self._lock:
-            await self._end_manual()
+            if snapshot:
+                self._check_target(snapshot)
+            else:
+                await self._end_manual()
             reply = await self._send("app_zoned_clean", [[xa, ya, xb, yb, max(1, min(3, repeats))]])
             return {"zone": [xa, ya, xb, yb], "repeats": repeats, "robot_reply": reply}
 
     async def clean_here(self, size_mm: int = 1000, repeats: int = 1) -> dict[str, Any]:
         """Zone-clean a square centred on the robot's current position."""
-        md = await self._map_data()
-        p = md.vacuum_position
+        snap = await self._target_map()
+        p = snap.data.vacuum_position
+        if not p:
+            raise RuntimeError("No current position available.")
         h = max(300, int(size_mm)) / 2
-        return await self.clean_zone(p.x - h, p.y - h, p.x + h, p.y + h, repeats)
+        return await self.clean_zone(p.x - h, p.y - h, p.x + h, p.y + h, repeats, snapshot=snap)
 
     async def spot(self) -> dict[str, Any]:
         """Roborock's built-in spot clean around the robot."""
@@ -570,36 +708,74 @@ class Robot:
 
     async def coverage(self, x0: float, y0: float, x1: float, y1: float) -> tuple[bytes, dict[str, Any]]:
         """How much of a zone the current or last job's path covered, with a picture marking missed cells in red."""
-        md = await self._map_data()
-        cov = mapviz.coverage(md, (x0, y0, x1, y1))
+        md = (await self._fresh_map()).data
+        cov = await asyncio.to_thread(mapviz.coverage, md, (x0, y0, x1, y1))
         pad = 800
-        png = mapviz.render(md, md.image.data, crop_mm=(min(x0, x1) - pad, min(y0, y1) - pad, max(x0, x1) + pad, max(y0, y1) + pad),
-                            zone=(x0, y0, x1, y1), uncovered=cov["missed_cells"], grid_mm=500)
+        crop = (min(x0, x1) - pad, min(y0, y1) - pad, max(x0, x1) + pad, max(y0, y1) + pad)
+        png = await asyncio.to_thread(mapviz.render, md, md.image.data, crop_mm=crop,
+                                      zone=(x0, y0, x1, y1), uncovered=cov["missed_cells"], grid_mm=500)
         missed = cov.pop("missed_cells")
         cov["missed_cells_count"] = len(missed)
         return png, cov
 
     # ---- camera ----------------------------------------------------------
     async def look(self) -> bytes:
-        if self.camera is None:
-            raise RuntimeError("This robot has no camera.")
-        async with self._lock:
-            return await self.camera.jpeg()
+        await self.ensure_camera()
+        return await self.camera.jpeg()
+
+    def _starting(self) -> bool:
+        return self._startup is not None and not self._startup.done()
+
+    def camera_stalled(self) -> bool:
+        return not self.camera.is_open or time.monotonic() - self.camera.last_frame_at > CAMERA_STALL_S
 
     async def ensure_camera(self) -> None:
-        """Open the camera for the live viewer if it is not already open."""
-        if self.camera is None:
-            raise RuntimeError("This robot has no camera.")
-        if not self.camera.is_open:
-            async with self._lock:
-                if not self.camera.is_open:
-                    await self.camera.open()
+        if self.camera is None or self._closing:
+            raise RuntimeError("Camera unavailable.")
+        if not self._starting() and (self.camera_stalled() or self._camera_lock.locked()):
+            self.cloud.check()
+            self._startup = asyncio.create_task(self._start_camera())
+            self._startup.add_done_callback(_observe)
+        if self._starting():
+            await asyncio.shield(self._startup)
         self.camera.last_used = time.monotonic()
 
-    async def close_camera(self) -> None:
-        if self.job_running():
-            raise RuntimeError("The robot is running a job; the camera stays on until it ends (switching it off "
-                               "mid-job can make the robot drop the job).")
-        if self.camera:
-            async with self._lock:
-                await self.camera.close()
+    async def _start_camera(self) -> None:
+        async with self._camera_lock:
+            cam = self.camera
+            if not self.camera_stalled():
+                return
+            if cam._started:
+                await self._guard()
+                if not self.camera_stalled():
+                    return
+                try:
+                    await cam.stop_preview(when=self.camera_stalled)
+                except Exception:
+                    if not self.camera_stalled():
+                        return
+                    raise
+                await cam.close_local()
+            await self._guard()
+            try:
+                async with asyncio.timeout(45):
+                    await cam.open()
+            except BaseException:
+                if not self._closing:
+                    await self._cleanup_preview()
+                raise
+
+    async def close_camera(self, *, idle: bool = False) -> None:
+        async with self._camera_lock:
+            cam = self.camera
+            if not cam or not cam._started:
+                return
+            await self._guard()
+
+            def unused():
+                return not cam.subscribers and (not cam.is_open or time.monotonic() - cam.last_used > CAMERA_IDLE_S)
+
+            if idle and not unused():
+                return
+            await cam.stop_preview(when=unused if idle else None)
+            await cam.close_local()

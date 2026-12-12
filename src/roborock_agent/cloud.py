@@ -25,7 +25,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 from . import config
@@ -36,7 +36,6 @@ VIEWER_ACTIVE_S = 30  # the App polls /live every second; older than this means 
 POLL_ACTIVE_S = 1.0
 POLL_IDLE_S = 3.0
 STATUS_EVERY_S = 3.0
-MAP_EVERY_S = 15.0
 STILL_EVERY_S = 10.0  # only a fallback for when live video cannot connect
 
 
@@ -58,9 +57,13 @@ class CloudLink:
     def __init__(self, robot, stream, viewer, url: str, token: str) -> None:  # noqa: ANN001
         self.robot, self.stream, self.viewer = robot, stream, viewer
         self.url, self.token = url, token
-        self.viewer_at: float = 0.0  # monotonic time the App was last seen open
-        self._task: asyncio.Task | None = None
+        self.viewer_at: float = float("-inf")  # monotonic time the App was last seen open
+        self._loops: list[asyncio.Task] = []
         self._session = None
+        self._work: dict[str, asyncio.Task] = {}
+        self._sent: dict[str, float] = {}
+        self._frame = 0
+        self._still_after = 0.0
 
     @property
     def app_open(self) -> bool:
@@ -71,11 +74,16 @@ class CloudLink:
 
         self._session = aiohttp.ClientSession(headers={"X-Build-Server-Token": self.token},
                                               timeout=aiohttp.ClientTimeout(total=20))
-        self._task = asyncio.create_task(self._run())
+        self._loops = [asyncio.create_task(self._run()), asyncio.create_task(self._publish())]
 
     async def close(self) -> None:
-        if self._task:
-            self._task.cancel()
+        for task in self._loops:
+            task.cancel()
+        await asyncio.gather(*self._loops, return_exceptions=True)
+        tasks = list(self._work.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         if self._session:
             await self._session.close()
 
@@ -83,7 +91,7 @@ class CloudLink:
         async with self._session.request(method, self.url + API + path, json=body, params=params or None) as r:
             text = await r.text()
             if r.status >= 400:
-                raise RuntimeError(f"{method} {path} answered {r.status}: {text[:200]}")
+                raise RuntimeError(f"{method} {path} answered {r.status}")
             return json.loads(text) if text else {}
 
     def _note_viewer(self, poll: dict[str, Any]) -> None:
@@ -93,54 +101,81 @@ class CloudLink:
 
     async def _answer(self, offer: dict[str, Any]) -> None:
         try:
-            sdp = await self.stream.answer(offer["sdp"])
-            await self._call("POST", "/helper/answer", {"id": offer["id"], "sdp": sdp})
-            self.viewer.record("live-video", {"viewer": "Roborock Live"}, True)
-        except Exception as e:  # tell the App why, so it does not wait forever
-            LOG.warning("could not answer live-video request: %s", e)
-            try:
-                await self._call("POST", "/helper/answer", {"id": offer["id"], "error": f"{type(e).__name__}: {e}"})
-            except Exception:
-                pass
+            pc = await self.stream.answer(offer["sdp"])
+        except Exception:
+            seconds = self.robot.cloud.retry_s
+            reason = f"Cloud busy. Retrying in {seconds} s." if seconds else "Camera unavailable."
+            await self._call("POST", "/helper/answer", {"id": offer["id"], "error": reason})
+            return
+        try:
+            await self._call("POST", "/helper/answer", {"id": offer["id"], "sdp": pc.localDescription.sdp})
+        except BaseException:
+            await self.stream.drop(pc)
+            raise
+        self.viewer.record("live-video", {"viewer": "Roborock Live"}, True)
 
-    async def _push(self, sent: dict[str, float]) -> None:
-        now = time.monotonic()
-        body: dict[str, Any] = {}
-        if now - sent.get("status", 0) >= STATUS_EVERY_S:
-            body["status"] = await self.robot.status()
-            body["activity"] = list(self.viewer.activity)
-            sent["status"] = now
-        if now - sent.get("map", 0) >= MAP_EVERY_S:
-            png, _ = await self.robot.map()
-            body["map_png_b64"] = base64.b64encode(png).decode()
-            sent["map"] = now
+    async def _push_status(self) -> None:
+        body = {"status": await self.robot.status(), "activity": list(self.viewer.activity)}
+        await self._call("POST", "/ingest", body)
+        self._sent["status"] = time.monotonic()
+
+    async def _push_map(self) -> None:
+        snap = await self.robot.watch_map()
+        if snap and snap.captured != self._sent.get("map") and not self.robot.cloud.retry_s:
+            await self._call("POST", "/ingest", {"map_png_b64": base64.b64encode(snap.png).decode()})
+            self._sent["map"] = snap.captured
+
+    async def _push_still(self) -> None:
+        try:
+            await self.robot.ensure_camera()
+        finally:
+            self._still_after = time.monotonic() + STILL_EVERY_S
         cam = self.robot.camera
-        if cam is not None and now - sent.get("still", 0) >= STILL_EVERY_S:
-            if not cam.is_open:
-                await self.robot.ensure_camera()
-            jpeg = cam.latest_jpeg()
-            if jpeg:
-                body["camera_jpeg_b64"] = base64.b64encode(jpeg).decode()
-                cam.last_used = now
-            sent["still"] = now
-        if body:
-            await self._call("POST", "/ingest", body)
+        number = cam.frame_no
+        if number != self._frame and (jpeg := cam.latest_jpeg()):
+            await self._call("POST", "/ingest", {"camera_jpeg_b64": base64.b64encode(jpeg).decode()})
+            self._frame = number
+            self._sent["still"] = time.monotonic()
+
+    def _schedule(self, key, operation, *args) -> None:
+        if key in self._work:
+            return
+
+        async def run():
+            try:
+                await operation(*args)
+            except Exception:
+                LOG.info("%s failed", operation.__name__)
+            finally:
+                self._work.pop(key, None)
+
+        self._work[key] = asyncio.create_task(run())
+
+    def _push(self) -> None:
+        now = time.monotonic()
+        if now - self._sent.get("status", float("-inf")) >= STATUS_EVERY_S:
+            self._schedule("status", self._push_status)
+        if self.robot.camera and now >= self._still_after:
+            self._schedule("still", self._push_still)
+        if not self.robot.cloud.retry_s:
+            self._schedule("map", self._push_map)
 
     async def _run(self) -> None:
-        sent: dict[str, float] = {}
         while True:
             try:
                 poll = await self._call("GET", "/helper/poll")
                 self._note_viewer(poll)
                 for offer in poll.get("offers", []):
-                    asyncio.create_task(self._answer(offer))
-                if self.app_open:
-                    await self._push(sent)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:  # keep trying; the App backend may be cold or the network down
-                LOG.warning("Roborock Live: %s", e)
+                    self._schedule("offer-" + str(offer["id"]), self._answer, offer)
+            except Exception:
+                LOG.info("helper poll failed")
             await asyncio.sleep(POLL_ACTIVE_S if self.app_open else POLL_IDLE_S)
+
+    async def _publish(self) -> None:
+        while True:
+            if self.app_open:
+                self._push()
+            await asyncio.sleep(POLL_ACTIVE_S)
 
 
 # ---- the waker ----------------------------------------------------------------
@@ -159,7 +194,7 @@ def serve() -> None:
     if cfg is None:
         sys.exit(f"Roborock Live is not set up: {config.CLOUD_FILE} needs ROBOROCK_LIVE_URL and ROBOROCK_LIVE_TOKEN.")
     url, token = cfg
-    LOG.info("waiting for Roborock Live at %s", url)
+    LOG.info("waiting for Roborock Live")
     errors = 0
     while True:
         try:
@@ -172,10 +207,10 @@ def serve() -> None:
                 _start_helper()
         except SystemExit as e:  # the helper failed to start; keep serving
             LOG.warning("%s", e)
-        except (urllib.error.URLError, OSError, ValueError) as e:
+        except (urllib.error.URLError, OSError, ValueError):
             errors += 1
             if errors in (1, 10) or errors % 100 == 0:
-                LOG.warning("cannot reach Roborock Live: %s", e)
+                LOG.warning("cannot reach Roborock Live")
         time.sleep(POLL_IDLE_S if errors == 0 else min(60, POLL_IDLE_S * errors))
 
 

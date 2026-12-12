@@ -13,7 +13,6 @@ import logging
 import os
 import sys
 import time
-import traceback
 from typing import Any
 
 from . import cloud, config
@@ -47,9 +46,9 @@ class Helper:
             resp: dict[str, Any] = {"ok": True, "result": result}
             self.viewer.record(cmd, args, True)
         except Exception as e:  # report every failure to the CLI
-            LOG.warning("request failed: %s", traceback.format_exc())
+            LOG.warning("request failed")
             resp = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-            self.viewer.record(cmd, args, False, resp["error"])
+            self.viewer.record(cmd, args, False, "Command failed.")
         finally:
             self.busy -= 1
             self.last_request = time.monotonic()
@@ -112,17 +111,15 @@ class Helper:
         raise ValueError(f"Unknown command: {cmd}")
 
     async def run(self) -> None:
-        config.ensure_home()
-        if config.SOCKET.exists():
-            config.SOCKET.unlink()
-        await self.robot.start()
-        await self.viewer.start(config.VIEWER_PORT)
-        if self.cloud:
-            await self.cloud.start()
-        self.server = await asyncio.start_unix_server(self.handle, path=str(config.SOCKET))
-        os.chmod(config.SOCKET, 0o600)
-        LOG.info("helper ready")
+        config.SOCKET.unlink(missing_ok=True)
         try:
+            await self.robot.start()
+            await self.viewer.start(config.VIEWER_PORT)
+            if self.cloud:
+                await self.cloud.start()
+            self.server = await asyncio.start_unix_server(self.handle, path=str(config.SOCKET))
+            os.chmod(config.SOCKET, 0o600)
+            LOG.info("helper ready")
             async with self.server:
                 while self.server.is_serving():
                     await asyncio.sleep(5)
@@ -133,8 +130,7 @@ class Helper:
                         LOG.info("idle, exiting")
                         break
         finally:
-            if config.SOCKET.exists():
-                config.SOCKET.unlink()
+            config.SOCKET.unlink(missing_ok=True)
             if self.cloud:
                 await self.cloud.close()
             await self.stream.close()
@@ -146,7 +142,9 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s",
                         stream=sys.stderr)
     logging.getLogger("roborock").setLevel(logging.WARNING)
-    asyncio.run(Helper().run())
+    if lock := config.claim_helper():
+        with lock:
+            asyncio.run(Helper().run())
 
 
 if __name__ == "__main__":

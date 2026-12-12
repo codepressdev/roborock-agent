@@ -66,13 +66,23 @@ Manual driving is capped at 0.3 m/s, 90°/s and 3-second bursts.
 
 Opening the page wakes the helper, which connects to the robot and turns on the camera. Video goes straight from your machine to the browser over WebRTC at the camera's own rate (about 12 frames a second on a Qrevo Edge); the backend only passes the handshake, status, map and a still picture. Networks that block direct connections (some phone carriers) fall back to the still picture. The waker makes one small request every few seconds and never talks to the robot.
 
+## Refresh and recovery
+
+The CLI and waker share one helper per `ROBOROCK_AGENT_HOME`. They wait for the same startup even on a slow connection. The helper releases its lock on exit, and the next start can replace a leftover socket.
+
+- `status` reads the robot state over the local network when available. Position and room come from the last successful map and can be older than the battery or state. Both are unknown until a map is available.
+- Local and remote viewers share a map. The first refresh waits for camera setup to finish or proceeds without a camera. The helper refreshes about once a minute while watched and keeps the previous picture if a read fails. The fallback still updates about every ten seconds when new frames are arriving.
+- `rooms`, `map`, `coverage`, and commands that look up a target request a fresh map. They can share a read already in progress. If a fresh map is unavailable, the command fails. The helper never uses a saved picture to pick a destination or retries a movement command on another connection.
+- Viewers and `look` share one preview through the first frame. During a job or when the robot state is unknown, the helper leaves the preview alone. If the camera was off, wait until the job finishes to open it.
+- A robot cloud timeout pauses cloud requests for 75 seconds, including across helper restarts. Local commands and working video can continue. During recovery, status can include `cloud_retry_s`, the whole seconds remaining when sampled. The helper can resume map refreshes and camera setup once the pause ends. A viewer whose video request failed can then request video again.
+
 ## How it works
 
 - `python-roborock` connects to the robot over your local network or Roborock's cloud.
 - The camera is a WebRTC stream, signalled through Roborock's cloud, received with `aiortc`. The robot ignores large offers, so only IPv4 candidates are sent.
 - `go-to` uses the robot's own go-to-point navigation; room targets are picked well inside the room's floor on the map.
 - The live viewer is an aiohttp server inside the helper: an MJPEG stream of the camera and a page polling status and the map. While it is open the camera stays on and the helper does not idle out; change the port with `ROBOROCK_AGENT_PORT` (default 8765).
-- Live video to a browser re-sends each robot frame on a separate WebRTC connection per viewer (`stream.py`). If the robot's stream stalls while someone watches, the camera is restarted.
+- Live video to a browser re-sends each robot frame on a separate WebRTC connection per viewer (`stream.py`). If the stream stalls while someone watches, the helper can restart it once the robot is idle.
 - Coverage compares the cleaning path the robot reports with the floor cells of the rectangle.
 
 ## License
