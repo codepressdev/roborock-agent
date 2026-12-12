@@ -4,13 +4,144 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
-from aiortc import RTCIceGatherer, RTCPeerConnection
+from aiortc import sdp
 from aiortc.mediastreams import MediaStreamError
 from PIL import Image
 
-from roborock_agent import cloud, config, helper, robot, viewer
+from roborock_agent import cloud, config, helper, robot, stream, viewer
+
+
+class Peer:
+    """Negotiation and sender callbacks only. No ICE, sockets or real media."""
+
+    def __init__(self, config):
+        self.config = config
+        self.connectionState = "connected"
+        self.localDescription = NS(sdp=description(direction="sendonly"))
+        self.sender = object()
+        self.events = {}
+
+    def on(self, name):
+        return lambda callback: self.events.update({name: callback})
+
+    async def setRemoteDescription(self, offer):
+        pass
+
+    def addTrack(self, track):
+        return self.sender
+
+    async def createAnswer(self):
+        return self.localDescription
+
+    async def setLocalDescription(self, answer):
+        pass
+
+    def getTransceivers(self):
+        return [NS(kind="video", sender=self.sender, currentDirection="sendonly")]
+
+    async def close(self):
+        self.connectionState = "closed"
+
+
+def description(kind="video", direction="recvonly", fingerprints=True, port=9):
+    session = sdp.SessionDescription()
+    session.origin = "- 1 1 IN IP4 127.0.0.1"
+    media = sdp.MediaDescription(kind, port, "UDP/TLS/RTP/SAVPF", [96])
+    media.direction = direction
+    media.rtcp_mux = True
+    media.rtp.muxId = "0"
+    media.rtp.codecs = [sdp.RTCRtpCodecParameters(mimeType="video/VP8", clockRate=90000, payloadType=96)]
+    media.ice = sdp.RTCIceParameters(usernameFragment="test", password="f" * 24)
+    if fingerprints:
+        fingerprint = sdp.RTCDtlsFingerprint(algorithm="sha-256", value=":".join(["00"] * 32))
+        media.dtls = sdp.RTCDtlsParameters(fingerprints=[fingerprint])
+    session.media.append(media)
+    return str(session)
+
+
+class Service:
+    """Synthetic single-slot service with separate page and machine bindings."""
+
+    def __init__(self, clock):
+        self.clock = clock
+        self.phase = "off"
+        self.calls = []
+        self.number = 0
+        self.page = "1" * 64
+        self.claimed = asyncio.Event()
+        self.answered = asyncio.Event()
+        self.confirmed = asyncio.Event()
+        self.offer = description()
+
+    def prepare(self):
+        if self.phase != "off":
+            return "busy"
+        self.number += 1
+        self.key = f"{self.number:064x}"
+        self.phase = "prepared"
+        self.deadline = self.clock() + 35
+        return self.key
+
+    def viewer(self, op, page, key, challenge=None):
+        if (page, key) != (self.page, self.key) or self.phase == "off":
+            raise LookupError
+        if op == "offer" and self.phase == "prepared":
+            self.phase = "pending"
+        elif op == "confirm" and self.phase == "challenge" and challenge == self.challenge:
+            self.phase = "confirmed"
+            self.confirmed.set()
+        elif op == "heartbeat" and self.phase in ("answered", "live"):
+            self.phase = "live"
+            self.deadline = self.clock() + 8
+        elif op == "stop":
+            self.phase = "off"
+        else:
+            raise ValueError
+
+    def peek(self):
+        return {"waiting": int(self.phase == "pending")}
+
+    async def call(self, method, path, body):
+        assert method == "POST"
+        if path == "/ingest":
+            assert "camera_jpeg_b64" not in body
+            return {}
+        assert path.startswith("/v2/helper/")
+        op = path.split("/")[-1]
+        self.calls.append(op)
+        now = self.clock()
+        if op == "claim":
+            assert set(body) == {"instance", "generation"}
+            if self.phase != "pending":
+                return {"phase": "off"}
+            self.challenge = f"{100 + self.number:064x}"
+            self.binding = dict(body, challenge=self.challenge)
+            self.phase = "challenge"
+            self.expires = now + 6
+            self.claimed.set()
+            return {"phase": "challenge", "challenge": self.challenge}
+        if (any(body.get(k) != v for k, v in self.binding.items())
+                or self.phase == "off" or now >= min(self.deadline, self.expires)):
+            raise LookupError
+        extra = {}
+        if op == "grant" and self.phase == "challenge":
+            return {"phase": "challenge"}
+        if op == "grant" and self.phase == "confirmed":
+            self.phase = "granted"
+            extra["sdp"] = self.offer
+        elif op == "answer" and self.phase == "granted" and body.get("sdp"):
+            self.phase = "answered"
+            self.answered.set()
+        elif op == "end":
+            assert body["reason"] in ("stopped", "busy", "unavailable")
+            self.phase = "off"
+            return {"phase": "off"}
+        elif op != "lease" or self.phase not in ("granted", "answered", "live"):
+            raise ValueError
+        self.expires = now + 8
+        return dict(phase=self.phase, lease_ms=1000 * min(8, self.deadline - now), **extra)
 
 
 class CameraOff(unittest.IsolatedAsyncioTestCase):
@@ -21,8 +152,7 @@ class CameraOff(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(robot, "NAMES_FILE", self.home / "names"))
         self.enterContext(patch.object(cloud, "settings", return_value=("fixture", "fixture")))
         self.enterContext(patch.object(robot.mapviz, "render", return_value=b"map"))
-        # Exercise aiortc SDP negotiation, never gather addresses or contact STUN.
-        self.enterContext(patch.object(RTCIceGatherer, "gather", AsyncMock()))
+        self.enterContext(patch.object(stream, "RTCPeerConnection", Peer))
         self.now = 100
         for module in (cloud, robot):
             self.enterContext(patch.object(module, "time", NS(monotonic=lambda: self.now)))
@@ -60,14 +190,6 @@ class CameraOff(unittest.IsolatedAsyncioTestCase):
     def command(self, cmd):
         return self.helper.dispatch(cmd, {})
 
-    async def offer(self, kind="video", direction="recvonly"):
-        pc = RTCPeerConnection()
-        try:
-            pc.addTransceiver(kind, direction=direction)
-            return (await pc.createOffer()).sdp
-        finally:
-            await pc.close()
-
     def uploads(self, field):
         return [call.args[2] for call in self.link._call.await_args_list
                 if call.args[1] == "/ingest" and field in call.args[2]]
@@ -76,15 +198,23 @@ class CameraOff(unittest.IsolatedAsyncioTestCase):
         self.link._call.reset_mock()
         self.cam.open.reset_mock()
         self.r.snapshot = None
-        for second in (0, 12, 24):
+        self.link._sent.clear()
+        self.link._call.return_value = {
+            "viewer_at": "2026-01-01T00:00:00Z", "server_time": "2026-01-01T00:00:00Z",
+            "waiting": 1, "offers": [{"id": 1, "sdp": description()}],
+        }
+        start = Mock()
+        for _ in range(3):
             self.now += 12
-            stamp = f"2026-01-01T00:00:{second:02d}Z"
-            self.link._note_viewer({"viewer_at": stamp, "server_time": stamp})
-            self.assertTrue(self.link.app_open)
+            await self.link._poll()
+            cloud._wake(self.link._call.return_value, lambda: False, start)
+            self.assertFalse(self.link.app_open)
             self.link._push()
-            await asyncio.gather(*self.link._work.values(), self.viewer._refresh_map(), self.link._push_still())
-            self.assertEqual((await self.viewer.stream(None)).status, 503)
+            await asyncio.gather(*self.link._work.values(), self.viewer._refresh_map())
+            if self.r.camera_suppressed:
+                self.assertEqual((await self.viewer.stream(None)).status, 503)
             self.assertEqual((await self.viewer.snapshot(None)).status, 404)
+        start.assert_not_called()
         self.assertEqual(self.viewer.viewers, 0)
         self.assertEqual((await self.viewer.map_png(None)).body, b"map")
         self.assertEqual(len(self.uploads("map_png_b64")), 1)
@@ -92,23 +222,13 @@ class CameraOff(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.uploads("camera_jpeg_b64"))
         self.cam.open.assert_not_awaited()
 
-    async def test_polls_map_mjpeg_and_old_peer_across_restart(self):
-        offer = {"id": "old", "sdp": await self.offer()}
-        await self.link._answer(offer)
-        track, = self.stream.peers.values()
-        track.queue.put_nowait(self.cam._latest)
-        self.assertTrue(self.cam.latest_jpeg())
-        self.assertEqual(await self.command("camera-off"), {"camera": "off"})
-        self.assertIsNone(self.cam.latest_jpeg())
-        self.assertEqual(self.cam.subscribers, 0)
-        self.assertFalse(self.stream.peers)
-        with self.assertRaises(MediaStreamError):
-            await track.recv()
+    async def test_passive_with_and_without_suppression_and_across_restart(self):
+        await self.passive()
+        await self.command("camera-off")
         self.assertEqual((self.home / "camera-off").stat().st_mode & 0o777, 0o600)
-        await self.link._answer(offer)
         await self.passive()
         self.restart()
-        await self.link._answer(offer)
+        self.assertTrue(self.r.camera_suppressed)
         await self.passive()
         with patch.object(robot, "RUN_DIR", self.home / "other"):
             self.assertFalse(robot.Robot().camera_suppressed)
@@ -125,89 +245,13 @@ class CameraOff(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(Path(first["image"]).read_bytes().startswith(b"\xff\xd8"))
             else:
                 self.assertIn("url", first)
-            await self.link._push_still()
-            self.assertEqual(len(self.uploads("camera_jpeg_b64")), 1)
+            self.link._push()
+            await asyncio.gather(*self.link._work.values())
+            self.assertFalse(self.uploads("camera_jpeg_b64"))
             self.link._call.reset_mock()
             self.now += robot.CAMERA_STALL_S + 1
             await asyncio.gather(self.r.ensure_camera(), self.r.ensure_camera())
             self.assertEqual(self.cam.open.await_count, 2)
-
-    async def test_invalid_duplicate_and_distinct_offers(self):
-        await self.command("camera-off")
-        sdp = await self.offer()
-        incomplete = "\r\n".join(line for line in sdp.splitlines() if not line.startswith("a=fingerprint:"))
-        with self.assertRaises(ValueError):
-            await self.stream.answer(sdp)  # no offer ID was claimed
-        for offer in ({"id": "", "sdp": sdp}, {"id": True, "sdp": sdp}, {"sdp": sdp},
-                      {"id": "missing"}, {"id": "broken", "sdp": "bad"},
-                      {"id": "incomplete", "sdp": incomplete},
-                      {"id": "audio", "sdp": await self.offer("audio")},
-                      {"id": "inactive", "sdp": await self.offer(direction="inactive")},
-                      {"id": "sender", "sdp": await self.offer(direction="sendonly")},
-                      {"id": "broken", "sdp": sdp}):
-            await self.link._answer(offer)
-            self.assertTrue(self.r.camera_suppressed)
-            self.assertEqual(self.cam.subscribers, 0)
-        self.cam.open.assert_not_awaited()
-        await asyncio.gather(*(self.link._answer({"id": n, "sdp": sdp}) for n in (1, 1, 2)))
-        self.cam.open.assert_awaited_once()
-        self.assertEqual(self.cam.subscribers, 2)
-        self.assertFalse(self.r.camera_suppressed)
-        await self.link._push_still()
-        self.assertEqual(len(self.uploads("camera_jpeg_b64")), 1)
-
-    async def test_pending_poll_and_negotiation_cannot_rearm(self):
-        sdp = await self.offer()
-        for stage in ("poll", "negotiation"):
-            offer = {"id": stage, "sdp": sdp}
-            entered, release = asyncio.Event(), asyncio.Event()
-
-            async def gate(*args):
-                entered.set()
-                await release.wait()
-                return {"offers": [offer]}
-
-            if stage == "poll":
-                self.link._call.side_effect = gate
-                task = asyncio.create_task(self.link._run())
-            else:
-                self.stream._gather_candidates = gate
-                task = asyncio.create_task(self.link._answer(offer))
-            await asyncio.wait_for(entered.wait(), 1)
-            await self.command("camera-off")
-            release.set()
-            if stage == "poll":
-                await asyncio.sleep(0)
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
-                await asyncio.gather(*self.link._work.values())
-                self.link._call.side_effect = None
-            else:
-                await task
-            self.cam.open.assert_not_awaited()
-            self.restart()
-            await self.link._answer(offer)
-            self.cam.open.assert_not_awaited()
-            self.assertTrue(self.r.camera_suppressed)
-
-    async def test_busy_offer_is_consumed_and_cannot_bypass_cooldown(self):
-        await self.command("camera-off")
-        sdp = await self.offer()
-        self.r.v1.status.state_name = "cleaning"
-        await self.link._answer({"id": "busy", "sdp": sdp})
-        self.r.v1.status.state_name = "idle"
-        self.r.cloud.clock = lambda: self.now
-        self.r.cloud._until = self.now + 75
-        await self.link._answer({"id": "cooldown", "sdp": sdp})
-        self.assertIn("75 s", self.link._call.call_args.args[2]["error"])
-        self.now += 76
-        for old in ("busy", "cooldown"):
-            await self.link._answer({"id": old, "sdp": sdp})
-        self.cam.open.assert_not_awaited()
-        self.assertTrue(self.r.camera_suppressed)
-        await self.link._answer({"id": "fresh", "sdp": sdp})
-        self.cam.open.assert_awaited_once()
-        self.assertFalse(self.r.camera_suppressed)
 
     async def test_setup_and_second_off_fence_queued_requests(self):
         await self.command("camera-off")
@@ -240,49 +284,6 @@ class CameraOff(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await old
         self.cam.open.assert_not_awaited()
-
-    async def test_delayed_still_cannot_publish_after_off_even_after_reopen(self):
-        await self.r.ensure_camera()
-        entered, resume = asyncio.Event(), asyncio.Event()
-        ensure = self.r.ensure_camera
-
-        async def delayed(**kwargs):
-            await ensure(**kwargs)
-            entered.set()
-            await resume.wait()
-
-        with patch.object(self.r, "ensure_camera", delayed):
-            still = asyncio.create_task(self.link._push_still())
-            await asyncio.wait_for(entered.wait(), 1)
-            await self.command("camera-off")
-        await self.command("watch")
-        resume.set()
-        await still
-        self.assertFalse(self.uploads("camera_jpeg_b64"))
-        await self.link._push_still()
-        self.assertEqual(len(self.uploads("camera_jpeg_b64")), 1)
-
-    async def test_off_waits_for_an_upload_already_on_the_wire(self):
-        entered, resume = asyncio.Event(), asyncio.Event()
-
-        async def upload(*args):
-            entered.set()
-            await resume.wait()
-
-        self.link._call.side_effect = upload
-        still = asyncio.create_task(self.link._push_still())
-        await asyncio.wait_for(entered.wait(), 1)
-        viewer_waiting = asyncio.create_task(self.r.ensure_camera())
-        await asyncio.sleep(0)
-        await asyncio.wait_for(self.r.map(), 1)
-        closing = asyncio.create_task(self.command("camera-off"))
-        await asyncio.sleep(0)
-        self.assertFalse(closing.done())
-        resume.set()
-        await asyncio.gather(still, viewer_waiting, closing)
-        await self.link._push_still()
-        self.assertEqual(len(self.uploads("camera_jpeg_b64")), 1)
-        self.assertTrue(self.r.camera_suppressed)
 
     async def test_mjpeg_loop_and_subscriber_cannot_follow_a_new_generation(self):
         entered, resume = asyncio.Event(), asyncio.Event()
@@ -350,13 +351,15 @@ class CameraOff(unittest.IsolatedAsyncioTestCase):
         await self.passive()
         with patch.object(config, "read_camera_off", side_effect=PermissionError), self.assertLogs(robot.LOG):
             self.restart()
-        await self.link._answer({"id": "unknown", "sdp": await self.offer()})
+        with self.assertRaises(RuntimeError):
+            self.r.claim_offer("a" * 64, self.r.camera_generation)
         self.cam.open.assert_not_awaited()
         await self.passive()
 
     async def test_legacy_home_and_idle_close_allow_normal_viewer_start(self):
         await self.link._push_map()
-        self.cam.open.assert_awaited_once()
+        self.cam.open.assert_not_awaited()
+        await self.r.ensure_camera()
         self.now += robot.CAMERA_IDLE_S + 1
         await self.r.close_camera(idle=True)
         self.assertFalse(self.cam.is_open)
@@ -440,3 +443,458 @@ class CameraOff(unittest.IsolatedAsyncioTestCase):
         self.cam._trait.stop_preview.assert_not_awaited()
         self.assertFalse(self.cam.is_open)
         self.assertTrue(self.cam._started)
+
+    def pending(self):
+        service = self.service = Service(lambda: self.now)
+        self.link._call = AsyncMock(side_effect=service.call)
+        self.link.instance = "2" * 64
+        self.r.remote_generation = "3" * 64
+        self.serial = getattr(self, "serial", 0) + 1
+        service.number = self.serial
+        key = service.prepare()
+        service.viewer("offer", service.page, key)
+        return service
+
+    async def connected(self, service=None):
+        service = service or self.pending()
+        async def sleep(delay):
+            if not service.confirmed.is_set():
+                await service.confirmed.wait()
+            else:
+                self.assertLessEqual(delay, 2)
+                await self.tick.wait()
+                self.tick.clear()
+                self.now += 2  # Wake the scheduler at two-second intervals, even for shorter leases.
+
+        self.tick = asyncio.Event()
+        self.enterContext(patch.object(cloud, "sleep", sleep))
+        task = asyncio.create_task(self.link._poll())
+        self.link._loops = [task]
+        self.addAsyncCleanup(self.link.close)
+        await asyncio.wait_for(service.claimed.wait(), 1)
+        self.assertEqual(service.peek(), {"waiting": 0})
+        service.viewer("confirm", service.page, service.key, service.challenge)
+        await asyncio.wait_for(service.answered.wait(), 1)
+        track, = self.stream.peers.values()
+        return task, track
+
+    async def receive(self, track):
+        async with asyncio.timeout(1):
+            task = asyncio.create_task(track.recv())
+            while track.queue is None and not task.done():
+                await asyncio.sleep(0)
+            if track.queue is not None:
+                track.queue.put_nowait(NS(reformat=lambda **kw: NS(), pts=10, time_base=1))
+            return await task
+
+    async def test_single_activation_playback_stop_and_restore(self):
+        await self.command("camera-off")
+        service = Service(lambda: self.now)
+        self.link.instance, self.r.remote_generation = "2" * 64, "3" * 64
+        self.link._call.side_effect = service.call
+        start = Mock()
+        await self.link._poll()
+        for invalid in ({}, {"waiting": True}, {"waiting": 2}, {"waiting": "1"}):
+            cloud._wake(invalid, lambda: False, start)
+        key = service.prepare()
+        cloud._wake(service.peek(), lambda: False, start)
+        start.assert_not_called()
+        self.assertEqual(service.prepare(), "busy")
+        service.viewer("offer", service.page, key)
+        cloud._wake(service.peek(), lambda: False, start)
+        start.assert_called_once()
+        self.cam.open.assert_not_awaited()
+        task, track = await self.connected(service)
+        self.assertEqual(service.binding, dict(instance="2" * 64, generation="3" * 64,
+                                               challenge=service.challenge))
+        self.assertEqual(service.calls[:6], ["claim", "claim", "grant", "grant", "lease", "answer"])
+        self.cam.open.assert_not_awaited()
+        await self.link._poll()
+        self.assertEqual((await self.receive(track)).pts, 10)
+        self.cam.open.assert_awaited_once()
+        self.assertTrue(self.r.camera_suppressed)
+        self.assertEqual((await self.viewer.stream(None)).status, 503)
+        self.assertEqual(self.cam.local_subscribers, 0)
+        with self.assertRaises(RuntimeError):
+            await self.r.open_remote(track.attempt)
+        service.viewer("heartbeat", service.page, key)
+        self.now += 2
+        await track.attempt.validate()
+        self.assertEqual(track.attempt.phase, "live")
+        await self.receive(track)
+        service.viewer("stop", service.page, key)
+        with self.assertRaises(LookupError):
+            await track.attempt.validate()
+        await asyncio.wait_for(task, 1)
+        track.stop()
+        with self.assertRaises(MediaStreamError):
+            await track.recv()
+        self.assertFalse(self.stream.peers)
+        self.assertFalse(self.cam.is_open)
+        self.cam._trait.stop_preview.assert_awaited_once()
+        await self.link._poll()
+        cloud._wake(service.peek(), lambda: False, start)
+        start.assert_called_once()
+        self.cam.open.assert_awaited_once()
+
+    async def test_stop_before_claim_and_replay_after_restart(self):
+        service = self.pending()
+        service.viewer("stop", service.page, service.key)
+        await self.link._poll()
+        self.assertEqual(service.calls, ["claim"])
+        await self.command("camera-off")
+        service = self.pending()
+        task, track = await self.connected(service)
+        old = track.attempt
+        await self.command("camera-off")
+        await asyncio.wait_for(task, 1)
+        self.assertNotEqual(self.r.remote_generation, old.binding["generation"])
+        with self.assertRaises(RuntimeError):
+            await self.r.open_remote(old)
+        self.cam.open.assert_not_awaited()
+        self.restart()
+        self.assertNotEqual(self.link.instance, old.binding["instance"])
+        self.assertNotEqual(self.r.remote_generation, old.binding["generation"])
+        self.link._call.return_value = dict(phase="challenge", challenge=service.challenge)
+        await self.link._poll()
+        self.link._call.assert_awaited_once()
+        with self.assertRaises(MediaStreamError):
+            await track.recv()
+        self.cam.open.assert_not_awaited()
+
+    async def test_local_off_during_claim_grant_and_negotiation(self):
+        for stage in ("claim", "grant", "negotiate"):
+            service = self.pending()
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def delayed(method, path, body):
+                if path.endswith("grant"):
+                    service.viewer("confirm", service.page, service.key, service.challenge)
+                reply = await service.call(method, path, body)
+                if path.endswith(stage):
+                    entered.set()
+                    await release.wait()
+                return reply
+
+            async def negotiate(pc, answer):
+                entered.set()
+                await release.wait()
+
+            self.link._call.side_effect = delayed
+            with patch.object(Peer, "setLocalDescription", negotiate):
+                task = asyncio.create_task(self.link._poll())
+                await asyncio.wait_for(entered.wait(), 1)
+                await self.command("camera-off")
+                release.set()
+                await asyncio.wait_for(task, 1)
+            self.cam.open.assert_not_awaited()
+            self.assertFalse(self.stream.peers)
+            self.assertNotIn("answer", service.calls)
+            self.restart()
+
+    async def test_invalid_descriptions_and_grants(self):
+        for index, offer in enumerate(("", "bad", description("audio"), description(port=0),
+                                       description(fingerprints=False), description(direction="inactive"),
+                                       description(direction="sendonly"))):
+            self.link._call.side_effect = [
+                dict(phase="challenge", challenge=f"{index:064x}"),
+                dict(phase="granted", sdp=offer, lease_ms=8000),
+                dict(phase="off"),
+            ]
+            if offer:
+                with self.assertRaises(ExceptionGroup) as error:
+                    await self.link._poll()
+                self.assertIsNotNone(error.exception.subgroup(ValueError))
+            else:
+                await self.link._poll()
+            self.assertFalse(self.stream.peers)
+        self.cam.open.assert_not_awaited()
+
+    async def test_lost_grant_is_not_retried(self):
+        self.link._call.side_effect = [
+            dict(phase="challenge", challenge="f" * 64), TimeoutError(), dict(phase="off"),
+            dict(phase="challenge", challenge="f" * 64),
+        ]
+        with self.assertRaises(ExceptionGroup):
+            await self.link._poll()
+        await self.link._poll()
+        self.assertEqual([c.args[1].split("/")[-1] for c in self.link._call.await_args_list],
+                         ["claim", "grant", "end", "claim"])
+        self.cam.open.assert_not_awaited()
+
+    async def test_lease_limits_and_inflight_expiry(self):
+        for delay, duration, phase in ((1, 1000, "granted"), (6, 8000, "granted"), (0, True, "granted"),
+                                       (0, -1, "granted"), (0, None, "granted"), (0, 8000, "off")):
+            attempt = self.r.remote = cloud.Attempt(self.link)
+
+            async def slow(*args):
+                self.now += delay
+                return dict(phase=phase, lease_ms=duration)
+
+            self.link._call.side_effect = slow
+            with self.assertRaises(RuntimeError):
+                await attempt.validate()
+            self.assertTrue(attempt.stopped.is_set())
+        attempt = self.r.remote = cloud.Attempt(self.link)
+        start = self.now
+        delay, phase = 2, "granted"
+        await attempt.validate()
+        self.assertEqual(attempt.until, start + 8)
+        for _ in range(6):
+            self.now += 3
+            await attempt.validate()
+        self.assertEqual(attempt.until, start + 35)
+        self.now = start + 35
+        with self.assertRaises(RuntimeError):
+            await attempt.validate()
+
+    async def test_stop_in_guard_or_shielded_startup(self):
+        for stage in ("guard", "opening", "local-off"):
+            task, track = await self.connected()
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def gate():
+                entered.set()
+                await release.wait()
+                if stage != "guard":
+                    await self.open()
+
+            if stage == "guard":
+                self.r.v1.status.refresh.side_effect = gate
+            else:
+                self.cam.open.side_effect = gate
+            read = asyncio.create_task(track.recv())
+            await asyncio.wait_for(entered.wait(), 1)
+            if stage == "local-off":
+                off = asyncio.create_task(self.command("camera-off"))
+                await track.attempt.stopped.wait()
+            else:
+                self.service.viewer("stop", self.service.page, self.service.key)
+                with self.assertRaises(LookupError):
+                    await track.attempt.validate()
+            release.set()
+            with self.assertRaises(MediaStreamError):
+                await asyncio.wait_for(read, 1)
+            await asyncio.wait_for(task, 1)
+            if stage == "local-off":
+                await off
+            self.assertEqual(self.cam.open.await_count, int(stage != "guard"))
+            self.assertEqual(self.cam._trait.stop_preview.await_count, int(stage != "guard"))
+            self.assertFalse(self.cam.is_open)
+            self.restart()
+
+    async def test_busy_unknown_job_and_network_loss(self):
+        for failure in ("cleaning", "device_offline", "locked", None, "busy", "network"):
+            task, track = await self.connected()
+            if failure == "busy":
+                self.r.cloud._until = self.r.cloud.clock() + 75
+            elif failure == "network":
+                self.link._call.side_effect = OSError
+            else:
+                self.r.v1.status.state_name = failure
+            with self.assertRaises(MediaStreamError):
+                await self.receive(track)
+            await asyncio.wait_for(task, 1)
+            self.cam.open.assert_not_awaited()
+            self.assertFalse(self.stream.peers)
+            self.restart()
+
+    async def test_shared_local_use_survives_remote_stop(self):
+        for join in ("before", "during", "subscriber"):
+            if join == "before":
+                await self.r.ensure_camera()
+            task, track = await self.connected()
+            await self.receive(track)
+            if join == "during":
+                await self.command("look")
+            if join == "subscriber":
+                self.cam.subscribe()
+            pc, = self.stream.peers
+            pc.connectionState = "failed"
+            await pc.events["connectionstatechange"]()
+            await asyncio.wait_for(task, 1)
+            self.assertTrue(self.cam.is_open)
+            self.cam._trait.stop_preview.assert_not_awaited()
+            await self.command("camera-off")
+            self.assertFalse(self.cam.is_open)
+            self.cam._trait.stop_preview.assert_awaited_once()
+            config.clear_camera_off(self.home)
+            self.restart()
+
+    async def test_stall_expiry_and_deferred_cleanup(self):
+        for loss in ("stall", "expired", "exit", "network"):
+            task, track = await self.connected()
+            await self.receive(track)
+            self.r.v1.status.state_name = "cleaning"
+            if loss == "stall":
+                with patch.object(stream, "STALL_S", 0), self.assertRaises(MediaStreamError):
+                    await track.recv()
+            elif loss == "expired":
+                self.now += 8
+                with self.assertRaises(MediaStreamError):
+                    await track.recv()
+            elif loss == "network":
+                self.link._call.side_effect = OSError
+                with self.assertRaises(OSError):
+                    await track.attempt.validate()
+            else:
+                await self.link.close()
+            if not task.cancelled():
+                await asyncio.wait_for(task, 1)
+            self.assertFalse(self.cam.is_open)
+            self.assertTrue(self.cam._started)
+            self.cam._trait.stop_preview.assert_not_awaited()
+            self.r.v1.status.state_name = "charging"
+            await self.r.close_camera(idle=True)
+            self.cam._trait.stop_preview.assert_awaited_once()
+            self.cam.open.assert_awaited_once()
+            self.restart()
+
+    async def test_renewal_cannot_replace_viewer_heartbeat(self):
+        task, track = await self.connected()
+        await self.receive(track)
+        service = self.service
+        service.viewer("heartbeat", service.page, service.key)
+        start = self.now
+        for elapsed in (2, 4, 6):
+            self.tick.set()
+            async with asyncio.timeout(1):
+                while self.now < start + elapsed:
+                    await asyncio.sleep(0)
+            self.assertEqual(track.attempt.phase, "live")
+            self.assertEqual(track.attempt.until, start + 8)
+        self.tick.set()
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(self.now, start + 8)
+        self.assertFalse(self.cam.is_open)
+        self.cam.open.assert_awaited_once()
+        self.cam._trait.stop_preview.assert_awaited_once()
+
+    async def test_idle_recovery_ignores_remote_subscription(self):
+        task, track = await self.connected()
+        await self.receive(track)
+        self.cam.last_frame_at -= robot.CAMERA_STALL_S + 1
+        clock = NS(**vars(asyncio))
+        clock.sleep = AsyncMock(side_effect=[None, asyncio.CancelledError])
+        with patch.object(robot, "asyncio", clock), self.assertRaises(asyncio.CancelledError):
+            await self.r._close_idle_camera()
+        self.cam.open.assert_awaited_once()
+        self.cam._trait.stop_preview.assert_not_awaited()
+        await self.command("camera-off")
+        await asyncio.wait_for(task, 1)
+        self.cam._trait.stop_preview.assert_awaited_once()
+        self.assertFalse(self.stream.peers)
+
+    async def test_unconfirmed_end_and_late_peer_callback_cannot_drop_successor(self):
+        task, track = await self.connected()
+        await self.receive(track)
+        pc, = self.stream.peers
+        self.link._call.side_effect = OSError
+        with self.assertLogs(cloud.LOG, level="INFO") as logs:
+            track.stop()
+            await asyncio.wait_for(task, 1)
+        self.assertIn("unconfirmed", logs.output[-1])
+        task, current = await self.connected()
+        await self.receive(current)
+        pc.connectionState = "failed"
+        await pc.events["connectionstatechange"]()
+        await self.r.release_remote(track.attempt)
+        self.assertFalse(current.attempt.stopped.is_set())
+        self.assertTrue(self.cam.is_open)
+        current.stop()
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(self.cam.open.await_count, 2)
+        self.assertEqual(self.cam._trait.stop_preview.await_count, 2)
+
+    async def test_confirmation_cannot_cross_local_off_or_process_change(self):
+        service = self.pending()
+        old = self.r.remote = cloud.Attempt(self.link)
+        _, reply = await old.request("claim")
+        old.binding["challenge"] = reply["challenge"]
+        service.viewer("confirm", service.page, service.key, reply["challenge"])
+        await self.command("camera-off")
+        with self.assertRaises(cloud.Expired):
+            await old.approved("grant")
+        self.r.remote = None
+        for restart in (False, True):
+            if restart:
+                self.restart()
+                self.link._call.side_effect = service.call
+            new = self.r.remote = cloud.Attempt(self.link)
+            new.binding["challenge"] = reply["challenge"]
+            with self.assertRaises(LookupError):
+                await new.approved("grant")
+            self.r.remote = None
+            await self.link._poll()
+            self.cam.open.assert_not_awaited()
+
+    async def test_waker_and_machine_request_use_versioned_paths(self):
+        opener = Mock()
+        response = NS(read=lambda: b'{"waiting":1}')
+        opener.open.return_value = MagicMock()
+        opener.open.return_value.__enter__.return_value = response
+        with patch.object(cloud.urllib.request, "build_opener", return_value=opener):
+            self.assertEqual(cloud._peek("https://example.invalid", "fixture"), {"waiting": 1})
+        req = opener.open.call_args.args[0]
+        self.assertEqual(req.full_url, "https://example.invalid/api/roborock_live/v2/helper/peek")
+        self.assertEqual(req.get_method(), "GET")
+        self.assertEqual(req.get_header("X-build-server-token"), "fixture")
+        session = self.link._session = Mock()
+        session.request.return_value = MagicMock()
+        session.request.return_value.__aenter__.return_value = NS(status=404)
+        with self.assertRaises(RuntimeError):
+            await cloud.CloudLink._call(self.link, "POST", "/v2/helper/claim", {})
+        session.request.assert_called_once_with("POST", "fixture/api/roborock_live/v2/helper/claim",
+                                                json={}, allow_redirects=False)
+
+    async def test_answer_loss_preserves_local_preview(self):
+        await self.r.ensure_camera()
+        service = self.pending()
+
+        async def lost(method, path, body):
+            if path.endswith("grant"):
+                service.viewer("confirm", service.page, service.key, service.challenge)
+            reply = await service.call(method, path, body)
+            if path.endswith("answer"):
+                raise OSError
+            return reply
+
+        self.link._call.side_effect = lost
+        with self.assertRaises(ExceptionGroup):
+            await self.link._poll()
+        self.assertEqual(service.calls.count("answer"), 1)
+        self.assertFalse(self.stream.peers)
+        self.assertTrue(self.cam.is_open)
+        self.cam.open.assert_awaited_once()
+        self.cam._trait.stop_preview.assert_not_awaited()
+
+    async def test_stop_after_start_ack_interrupts_wait_for_first_frame(self):
+        task, track = await self.connected()
+        started = asyncio.Event()
+
+        async def opening():
+            self.cam._started = True
+            started.set()
+            await asyncio.Event().wait()
+
+        self.cam.open.side_effect = opening
+        read = asyncio.create_task(track.recv())
+        await asyncio.wait_for(started.wait(), 1)
+        track.stop()
+        await asyncio.wait_for(task, 1)
+        with self.assertRaises(asyncio.CancelledError):
+            await read
+        self.cam.open.assert_awaited_once()
+        self.cam._trait.stop_preview.assert_awaited_once()
+        self.assertFalse(self.cam._started)
+
+    async def test_challenge_expires_before_grant(self):
+        self.pending()
+
+        async def expire(delay):
+            self.now += 6
+
+        with patch.object(cloud, "sleep", expire):
+            await self.link._poll()
+        self.assertEqual(self.service.calls, ["claim", "grant", "end"])
+        self.cam.open.assert_not_awaited()
