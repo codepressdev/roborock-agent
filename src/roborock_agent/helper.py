@@ -42,19 +42,36 @@ class Helper:
         try:
             req = json.loads(await reader.readline())
             cmd, args = req.get("cmd", ""), req.get("args", {})
+            if cmd in ("observe", "steer"):
+                args = {**args, **req.get("private", {})}
             result = await self.dispatch(cmd, args)
             resp: dict[str, Any] = {"ok": True, "result": result}
-            self.viewer.record(cmd, args, True)
+            if cmd == "steer":
+                self.viewer.record(cmd, self._motion_args(args), result["motion"] == "sent")
+            elif cmd != "observe":
+                self.viewer.record(cmd, args, True)
         except Exception as e:  # report every failure to the CLI
             LOG.warning("request failed")
-            resp = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-            self.viewer.record(cmd, args, False, "Command failed.")
+            if cmd == "steer":
+                resp = {"ok": False, "error": "Steering refused. Stop and reassess. Do not resend."}
+                self.viewer.record(cmd, self._motion_args(args), False, "Command failed.")
+            elif cmd == "observe":
+                resp = {"ok": False, "error": "Observation unavailable. Check camera, history and robot state."}
+            else:
+                resp = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+                self.viewer.record(cmd, args, False, "Command failed.")
         finally:
             self.busy -= 1
             self.last_request = time.monotonic()
         writer.write((json.dumps(resp, default=str) + "\n").encode())
         await writer.drain()
         writer.close()
+
+    @staticmethod
+    def _motion_args(args):
+        if not isinstance(args, dict):
+            return {}
+        return {k: args[k] for k in ("speed", "turn", "ms") if type(args.get(k)) in (float, int)}
 
     async def dispatch(self, cmd: str, a: dict[str, Any]) -> Any:
         r = self.robot
@@ -75,6 +92,20 @@ class Helper:
             path = out / "map.png"
             path.write_bytes(png)
             return {"image": str(path), **info}
+        if cmd == "observe":
+            if set(a) == {"end"} and a["end"] is True:
+                return r.end_observation()
+            if set(a) == {"before"} and isinstance(a["before"], str):
+                return await r.observe(before=a["before"])
+            wait = a.get("wait", 0)
+            if set(a) - {"wait"} or type(wait) not in (int, float) or not 0 <= wait <= 6:
+                raise ValueError("Expected a wait of 0 to 6 seconds.")
+            return await r.observe(wait=wait)
+        if cmd == "steer":
+            if set(a) != {"speed", "turn", "ms", "from"}:
+                raise ValueError("Invalid steering request.")
+            r.validate_steer(a["speed"], a["turn"], a["ms"], a["from"])
+            return await r.steer(a["speed"], a["turn"], a["ms"], a["from"])
         if cmd == "look":
             path = out / "look.jpg"
             path.write_bytes(await r.look())
@@ -118,6 +149,11 @@ class Helper:
     async def run(self) -> None:
         config.SOCKET.unlink(missing_ok=True)
         try:
+            try:
+                config.sheet_directory(restart=True)
+            except (OSError, RuntimeError):
+                # A storage problem must not prevent stop or expose private paths.
+                LOG.warning("Could not clear previous observation files.")
             await self.robot.start()
             await self.viewer.start(config.VIEWER_PORT)
             if self.cloud:

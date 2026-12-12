@@ -21,7 +21,11 @@ from . import config
 # ---- talking to the helper ---------------------------------------------------
 async def _request(cmd: str, args: dict[str, Any]) -> dict[str, Any]:
     reader, writer = await asyncio.open_unix_connection(str(config.SOCKET), limit=2**24)
-    writer.write((json.dumps({"cmd": cmd, "args": args}) + "\n").encode())
+    request = {"cmd": cmd, "args": args.copy()}
+    if cmd in ("observe", "steer"):
+        # Legacy helpers record args in Live even on an unknown command.
+        request["private"] = {k: request["args"].pop(k) for k in ("before", "from") if k in args}
+    writer.write((json.dumps(request) + "\n").encode())
     await writer.drain()
     line = await reader.readline()
     writer.close()
@@ -65,13 +69,22 @@ def call(cmd: str, quiet: bool = False, **args: Any) -> Any:
     if not config.AUTH_FILE.exists():
         sys.exit("Not signed in. Run: roborock-agent login <your Roborock email>")
     if not _helper_alive():
+        if cmd == "steer" or (cmd == "observe" and (args.get("end") or args.get("before") is not None)):
+            print(json.dumps({"error": "Helper unavailable. Stop and reassess. Do not resend."}))
+            sys.exit(1)
         _start_helper()
-    resp = asyncio.run(_request(cmd, {k: v for k, v in args.items() if v is not None}))
+    try:
+        resp = asyncio.run(_request(cmd, {k: v for k, v in args.items() if v is not None}))
+    except (OSError, json.JSONDecodeError):
+        if cmd not in ("observe", "steer"):
+            raise
+        print(json.dumps({"error": "Reply lost. Stop and reassess. Do not resend."}))
+        sys.exit(1)
     if not resp.get("ok"):
         print(json.dumps({"error": resp.get("error")}, indent=1))
         sys.exit(1)
     if not quiet:
-        print(json.dumps(resp["result"], indent=1, default=str))
+        print(json.dumps(resp["result"], indent=None if cmd in ("observe", "steer") else 1, default=str))
     return resp["result"]
 
 
@@ -151,6 +164,16 @@ def _main() -> None:
     s.add_argument("--room", help="crop to one room")
     s.add_argument("--zone", nargs=4, type=float, metavar=("X0", "Y0", "X1", "Y1"), help="draw a zone")
     sub.add_parser("look", help="photo from the front camera (saved to a file)")
+    s = sub.add_parser("observe", help="read recent video as one labelled image")
+    group = s.add_mutually_exclusive_group()
+    group.add_argument("--wait", type=float, help="gather up to 6 seconds of new arrivals")
+    group.add_argument("--before", metavar="ID", help="read older frames without opening video")
+    group.add_argument("--end", action="store_true", help="forget this history and its images")
+    s = sub.add_parser("steer", help="one visual step with automatic feedback")
+    s.add_argument("speed", type=float, help="m/s, -0.3..0.3")
+    s.add_argument("turn", type=float, help="deg/s, -90..90, positive = left")
+    s.add_argument("ms", type=int, help="100..1000")
+    s.add_argument("--from", dest="source", required=True, metavar="ID")
     sub.add_parser("camera-off", help="turn the camera off now")
     s = sub.add_parser("watch", help="open a live page: camera, map and the agent's commands (this machine only)")
     s.add_argument("--no-open", action="store_true", help="print the address without opening a browser")
@@ -216,6 +239,10 @@ def _main() -> None:
         else:
             print('{"helper": "not running"}')
         return
+    if a.cmd == "observe":
+        return call("observe", wait=a.wait, before=a.before, end=a.end or None)
+    if a.cmd == "steer":
+        return call("steer", speed=a.speed, turn=a.turn, ms=a.ms, **{"from": a.source})
     if a.cmd == "map":
         return call("map", room=a.room, zone=a.zone)
     if a.cmd == "watch":
