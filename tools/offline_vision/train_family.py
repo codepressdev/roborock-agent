@@ -22,7 +22,7 @@ from train_debris import (
     truth_boxes,
 )
 
-VERSION = "family-forests-1"
+VERSION = "family-forests-2"
 
 
 def targets(view, boxes):
@@ -39,37 +39,36 @@ def targets(view, boxes):
 
 
 def samples(plan, pin, info):
-    by_id = {r["id"]: r for r in info["rows"]}
     owners = {
-        key: {
-            row["sheet"],
-            *(by_id[parent]["sheet"] for parent in row.get("parents", [])),
-        }
-        for key, row in by_id.items()
+        r["id"]: r["sheet"]
+        for r in info["rows"]
+        if r["split"] == "train" and not r.get("parents")
     }
     x = []
     y = []
     provenance = []
     ends = {}
     for group in ("native", "augmented"):
+        fields = {"split", "group", "source", "checksum"}
+        if group == "augmented":
+            fields.add("seed")
         for i, (p, view) in enumerate(stream(plan, pin, "train", group), 1):
+            # Check the common input before either prefix is sampled or mined.
+            # Even track=0 and twin=False identify diagnostic recipes.
+            if (
+                set(p) != fields
+                or p["split"] != "train"
+                or p["group"] != group
+                or p["source"] not in owners
+            ):
+                raise ValueError("training requires single-source original views")
             windows = Windows(view.image)
             boxes = windows.proposals() + truth_boxes(
                 view, np.random.default_rng(SEED + i)
             )
             x.append(windows.features(boxes))
             y.append(targets(view, boxes))
-            sheets = tuple(
-                sorted(
-                    {
-                        sheet
-                        for k in ("source", "donor")
-                        if k in p
-                        for sheet in owners[p[k]]
-                    }
-                )
-            )
-            provenance.extend([(group, sheets)] * len(boxes))
+            provenance.extend([(group, owners[p["source"]])] * len(boxes))
             if group == "augmented":
                 ends[i] = len(provenance)
     return np.vstack(x), np.vstack(y), provenance, ends
@@ -109,8 +108,8 @@ def fit(x, y, provenance, count, col):
     families = Counter()
     groups = Counter()
     for i in retained:
-        group, sheets = provenance[i]
-        families.update(sheets)
+        group, sheet = provenance[i]
+        families[sheet] += 1
         groups[group + "_" + str(y[i])] += 1
     stats = dict(
         cap=cap,

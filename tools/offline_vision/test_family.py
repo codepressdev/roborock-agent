@@ -108,22 +108,40 @@ class Family(unittest.TestCase):
             self.assertEqual(summary[split]["accepted"], 4)
             self.assertEqual(summary[split]["rejected"], 1)
             self.assertEqual(summary[split]["families"]["sheet"], 1)
-            extra = 1640 if split == "train" else 0
-            schedule = [
-                p
-                for p in recipes(rows, split, renderer, extra, n)
-                if p["group"] != "native"
-            ]
-            self.assertEqual(len(schedule), 2000 if split == "train" else 45)
+            amount = 2000 if split == "train" else 0
+            schedule = list(recipes(rows, split, renderer, amount, n))
+            aug = [p for p in schedule if p["group"] == "augmented"]
+            self.assertEqual(len(aug), amount)
+            for p in aug:
+                self.assertEqual(set(p), {"split", "source", "group", "seed"})
+            diagnostic = [p for p in schedule if p["group"] == "diagnostic"]
+            self.assertEqual(len(diagnostic), 9 * n)
             for j in range(n):
-                track = [p for p in schedule if p.get("track") == j]
+                track = [p for p in diagnostic if p.get("track") == j]
                 self.assertEqual(
                     tuple(p["phase"] for p in track if not p["twin"]), PHASES
                 )
                 self.assertEqual(len({(p["source"], p["donor"]) for p in track}), 1)
-                if split == "train":
-                    prefix = [p for p in schedule[:500] if p.get("track") == j]
-                    self.assertEqual(prefix, track if j < 10 else [])
+
+    def test_training_rejects_composite_metadata(self):
+        info = {"rows": self.rows}
+        for group in ("native", "augmented"):
+            for field, value in (("track", 0), ("donor", "train1"), ("twin", False)):
+                recipe = dict(
+                    split="train", group=group, source="train0", checksum="unused"
+                )
+                if group == "augmented":
+                    recipe["seed"] = 1
+                recipe[field] = value
+                batches = (
+                    [[(recipe, None)]] if group == "native" else [[], [(recipe, None)]]
+                )
+                with (
+                    self.subTest(group=group, field=field),
+                    patch.object(train_family, "stream", side_effect=batches),
+                    self.assertRaisesRegex(ValueError, "single-source"),
+                ):
+                    train_family.samples(None, None, info)
 
     def test_sheet_and_edit_counts(self):
         self.rows[2]["parents"] = ["train0", "train1"]
@@ -134,6 +152,10 @@ class Family(unittest.TestCase):
         self.assertEqual(summary["train"]["accepted"], 3)
         self.assertEqual(summary["train"]["edits"], 1)
         self.assertEqual(summary["train"]["families"]["sheet"], 1)
+        schedule = recipes(rows, "train", Renderer(self.root, rows), 20, 0)
+        self.assertNotIn(
+            "train2", [p["source"] for p in schedule if p["group"] == "augmented"]
+        )
         data = cv.imencode(".png", np.zeros((H + 1, W, 3), np.uint8))[1].tobytes()
         (self.root / "train0.png").write_bytes(data)
         self.rows[0]["sha256"] = digest(data)
@@ -191,12 +213,13 @@ class Family(unittest.TestCase):
         )
         self.assertEqual(native[-1].labels(), (-1, -1))
         self.assertEqual(len(list(stream(plan, key, "test", "diagnostic"))), 45)
-        for p, v in items:
-            if "track" in p:
-                if p["twin"] or p["phase"] == "loss":
-                    self.assertFalse(any(m.any() for m in v.visible))
-                else:
-                    self.assertTrue(v.visible[p["class"]].any())
+        diagnostic = list(stream(plan, key, "train", "diagnostic"))
+        self.assertEqual(len(diagnostic), 18)
+        for p, v in diagnostic:
+            if p["twin"] or p["phase"] == "loss":
+                self.assertFalse(any(m.any() for m in v.visible))
+            else:
+                self.assertTrue(v.visible[p["class"]].any())
         with self.assertRaises(FileExistsError), run_dir(plan):
             pass
         (plan / "INCOMPLETE").touch()

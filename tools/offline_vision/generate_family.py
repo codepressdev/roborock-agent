@@ -22,7 +22,7 @@ from generate_scenes import H, W, blank
 from localio import cv, np, run_dir
 from train_debris import cpu
 
-VERSION = "family-plan-1"
+VERSION = "family-plan-2"
 SIZES = (500, 2000)
 SEED = 2117
 PHASES = ("far", "approach", "partial", "loss", "return")
@@ -257,18 +257,28 @@ def recipes(rows, split, renderer, amount, tracks):
         raise ValueError("need supported controls and visible loose and mark donors")
     start = SEED + list(TARGETS).index(split) * 100000
     rng = np.random.default_rng(start)
+    originals = [r["id"] for r in group if not r.get("parents")]
+    if amount and not originals:
+        raise ValueError("no original training views")
     order = []
     while len(order) < amount:
-        order.extend(rng.permutation(len(group)))
-    # Complete tracks stay together at both nested boundaries. The occluded
-    # loss is identical with and without the target so include it only once.
-    next_single = 0
+        order.extend(rng.permutation(len(originals)))
+    for i, index in enumerate(order[:amount]):
+        yield dict(
+            split=split,
+            source=originals[index],
+            group="augmented",
+            seed=start + 10000 + i,
+        )
+
+    # The donor floor can leave visible seams. Keep every track and matched
+    # control outside both fits, even when its sources are training originals.
     for j in range(tracks):
         col = j % 2
         for attempt in range(len(donors[col])):
             pair = dict(
                 split=split,
-                group="augmented" if split == "train" else "diagnostic",
+                group="diagnostic",
                 track=j,
                 source=clean[j % len(clean)],
                 donor=donors[col][(j // 2 + attempt) % len(donors[col])],
@@ -285,14 +295,6 @@ def recipes(rows, split, renderer, amount, tracks):
             break
         else:
             raise ValueError("no eligible visible donor for track")
-        while next_single < (j + 1) * amount // tracks:
-            yield dict(
-                split=split,
-                source=group[order[next_single]]["id"],
-                group="augmented",
-                seed=start + 10000 + next_single,
-            )
-            next_single += 1
 
 
 def build(pack, key, out, total=SIZES[-1], tracks=40):
@@ -310,9 +312,7 @@ def build(pack, key, out, total=SIZES[-1], tracks=40):
     for split in TARGETS:
         counts = Counter()
         n = tracks if split == "train" else 5
-        extra = total - 9 * n if split == "train" else 0
-        if extra < 0:
-            raise ValueError("track budget")
+        extra = total if split == "train" else 0
         for p in recipes(rows, split, renderer, extra, n):
             view = renderer.render(p)
             sha = digest(view.image.tobytes())
