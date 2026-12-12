@@ -2,16 +2,21 @@
 
 import asyncio
 import base64
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, Mock, patch
 
+from av import VideoFrame
 from roborock.devices.cache import DeviceCacheData
 from roborock.devices.rpc.v1_channel import RpcChannel
 from roborock.devices.traits.v1.camera import CameraTrait
 from roborock.exceptions import RoborockException
+from roborock.protocols.camera_signaling import hash_camera_password
+from roborock.protocols.v1_protocol import LocalProtocolVersion
+from roborock.roborock_message import RoborockMessage, RoborockMessageProtocol
 from roborock.roborock_typing import RoborockCommand as C
 
 from roborock_agent import cloud, robot, stream, transport, viewer
@@ -31,7 +36,8 @@ class Clock:
 class Peer:
     """aiortc stand-in for both the incoming preview and outgoing browsers."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, config=None):
+        self.config = config
         self.connectionState = "new"
         self.events = {}
         self.localDescription = NS(sdp="fixture")
@@ -77,6 +83,7 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         self.peak = 0
         self.fail_local = set()
         self.responses = {}
+        self.real_rpc = RpcChannel._send_rpc
         self.enterContext(patch.object(RpcChannel, "_send_rpc", side_effect=self.wire))
         cache = NS(get=AsyncMock(return_value=DeviceCacheData()), set=AsyncMock())
         self.lan = NS(is_connected=True, connect=AsyncMock(), subscribe=AsyncMock(), close=Mock())
@@ -103,15 +110,38 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         return transport.Scheduler(self.home / "retry", self.r._eligible, clock=self.clock,
                                    sleep=self.clock.sleep, wall=self.clock)
 
-    def camera(self):
+    def camera(self, channel=None):
         trait = CameraTrait()
         trait._rpc_channel = self.channel.mqtt_rpc_channel
-        self.r.camera = robot.Camera(trait)
+        self.r.camera = robot.Camera(trait, channel)
         self.responses.update({
             C.GET_TURN_SERVER: {"urls": ["turn:fixture"]},
             C.GET_DEVICE_SDP: {"type": "answer", "sdp": "fixture"},
         })
         return self.r.camera
+
+    def v1_camera(self):
+        """Use real V1 local encoding, subscription, response matching and decoding."""
+        self.r.dev = self.channel
+        self.lan.protocol_version = LocalProtocolVersion.V1
+        self.lan.subscribe.return_value = Mock()
+        self.starts = []
+
+        async def publish(message):
+            self.assertEqual(message.protocol, RoborockMessageProtocol.GENERAL_REQUEST)
+            request = json.loads(json.loads(message.payload)["dps"]["101"])
+            op = request["method"]
+            if op == C.START_CAMERA_PREVIEW:
+                self.starts.append(request["params"])
+            reply = self.lan.subscribe.call_args.args[0]
+            value = self.responses.get(op, "ok")
+            result = await value() if callable(value) else value
+            data = json.dumps({"id": request["id"], "result": result})
+            reply(RoborockMessage(protocol=RoborockMessageProtocol.GENERAL_RESPONSE,
+                                  payload=json.dumps({"dps": {"102": data}}).encode()))
+
+        self.lan.publish = publish
+        return self.camera(self.channel)
 
     def frame(self):
         cam = self.r.camera
@@ -127,6 +157,8 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         if strategy.name == "local":
             if op in self.fail_local:
                 raise RoborockException("LAN error") from TimeoutError()
+            if hasattr(strategy.channel, "publish"):
+                return await self.real_rpc(strategy, request, logger)
             return {}
         self.active += 1
         self.peak = max(self.peak, self.active)
@@ -147,6 +179,189 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
 
     async def timeout(self):
         raise RoborockException("sensitive detail") from TimeoutError()
+
+    @property
+    def local_camera_calls(self):
+        return [(round(t, 3), op) for t, mode, op in self.trace
+                if mode == "local" and op not in (C.GET_STATUS, C.GET_ROOM_MAPPING)]
+
+    async def test_two_viewers_share_local_preview_until_frames_then_map(self):
+        cam = self.v1_camera()
+        await self.channel._local_connect()
+        frames = asyncio.Queue()
+
+        async def start():
+            await self.clock.sleep(0.2)  # pacing starts at the reply
+            return ["ok"]
+
+        async def ice():
+            cam._pc.events["track"](NS(kind="video", recv=frames.get))
+            # A frame arrives during the gap before the next ICE request.
+            frames.put_nowait(VideoFrame(2, 2))
+            return [base64.b64encode(b'{"candidate":"1 1 udp 42 127.0.0.1 1234 typ host"}').decode()]
+
+        self.responses.update({C.START_CAMERA_PREVIEW: start, C.GET_DEVICE_ICE: ice})
+        with self.assertLogs(transport.LOG, level="INFO") as logs:
+            a, b, snap = await asyncio.wait_for(asyncio.gather(
+                self.stream.answer("a"), self.stream.answer("b"), self.r.watch_map()), 2)
+        self.assertEqual(len(self.starts), 1)
+        self.assertEqual(self.starts[0]["client_id"], "fixture")
+        self.assertEqual(self.starts[0]["password"], hash_camera_password("1234"))
+        self.assertEqual([r.getMessage() for r in logs.records if r.msg.startswith("lan ")],
+                         ["lan start_camera_preview"])
+        self.assertEqual(cam._pc.config.iceServers, [])
+        self.assertEqual(cam.subscribers, 2)
+        for pc in (a, b):
+            self.assertEqual(pc.config.iceServers, stream.ICE_SERVERS)
+        self.assertEqual(cam.frame_no, 1)
+        self.assertLess(cam.last_frame_at, snap.captured)
+        self.assertEqual(self.mqtt, [(0, C.GET_NETWORK_INFO), (5, C.GET_MAP_V1)])
+
+        async def received_pts():
+            pair = await asyncio.wait_for(asyncio.gather(*(t.recv() for t in self.stream.peers.values())), 1)
+            self.assertEqual(pair[0].pts, pair[1].pts)
+            return pair[0].pts
+
+        first = await received_pts()
+        await self.clock.sleep(0.1)
+        frames.put_nowait(VideoFrame(2, 2))
+        self.assertGreater(await received_pts(), first)
+        self.assertEqual(cam.frame_no, 2)
+        await self.stream.close()
+        with self.assertLogs(transport.LOG, level="INFO") as logs:
+            await self.r.close_camera()
+        self.assertEqual([r.getMessage() for r in logs.records], ["lan stop_camera_preview"])
+        self.assertEqual(self.local_camera_calls, [
+            (0, C.START_CAMERA_PREVIEW), (0.8, C.SEND_SDP_TO_ROBOT),
+            (1.4, C.GET_DEVICE_SDP), (2, C.GET_DEVICE_ICE), (5.1, C.STOP_CAMERA_PREVIEW)])
+        self.assertEqual(self.mqtt, [(0, C.GET_NETWORK_INFO), (5, C.GET_MAP_V1)])
+
+    async def test_no_lan_at_start_stays_on_mqtt_after_reconnect(self):
+        cam = self.v1_camera()
+        self.lan.is_connected = False
+        self.camera_ready(cam)
+
+        async def connect():
+            self.lan.is_connected = True
+            return {}
+
+        self.responses[C.START_CAMERA_PREVIEW] = connect
+        await self.r.ensure_camera()
+        self.assertEqual(len(cam._pc.config.iceServers), 2)
+        await self.r.close_camera()
+        self.assertEqual(self.local_camera_calls, [])
+        self.assertEqual(self.mqtt, [(0, C.GET_STATUS), (1.5, C.START_CAMERA_PREVIEW),
+                                     (3, C.GET_TURN_SERVER), (4.5, C.SEND_SDP_TO_ROBOT),
+                                     (6, C.GET_DEVICE_SDP), (7.5, C.GET_DEVICE_ICE),
+                                     (9, C.STOP_CAMERA_PREVIEW)])
+
+    async def test_local_loss_after_start_defers_stop_until_lan_returns(self):
+        cam = self.v1_camera()
+
+        async def disconnect():
+            self.lan.is_connected = False
+            return ["ok"]
+
+        self.responses[C.START_CAMERA_PREVIEW] = disconnect
+        with self.assertRaises(RoborockException):
+            await self.r.ensure_camera()
+        self.assertTrue(cam._started)
+        self.assertIsNone(cam._pc)
+        self.clock.now += 30
+        with self.assertRaises(RoborockException):
+            await self.r.ensure_camera()
+        self.assertEqual(self.local_camera_calls, [(0, C.START_CAMERA_PREVIEW)])
+        self.lan.is_connected = True
+        await self.r.close_camera()
+        self.assertEqual(self.local_camera_calls[-1][1], C.STOP_CAMERA_PREVIEW)
+        self.assertFalse(cam._started)
+        self.assertEqual(self.mqtt, [])
+
+    async def test_local_rejection_and_ambiguous_start_never_replay_or_stop(self):
+        cam = self.v1_camera()
+        for result in (["rejected"], self.timeout):
+            self.responses[C.START_CAMERA_PREVIEW] = result
+            with self.assertRaises(RoborockException):
+                await self.r.ensure_camera()
+            self.lan.is_connected = False
+            with self.assertRaises(RuntimeError):
+                await self.r.ensure_camera()
+            await self.r._cleanup_preview()
+            self.assertFalse(cam._started)
+            self.assertEqual(self.mqtt, [])
+            self.assertEqual(self.r.cloud.retry_s, 0)
+            self.lan.is_connected = True
+            self.clock.now += 30
+        self.assertEqual(self.local_camera_calls, [(0, C.START_CAMERA_PREVIEW), (30, C.START_CAMERA_PREVIEW)])
+
+    async def test_local_offer_timeout_cleans_up_once_without_fallback(self):
+        cam = self.v1_camera()
+        self.responses[C.SEND_SDP_TO_ROBOT] = self.timeout
+        with self.assertRaises(RoborockException):
+            await self.r.ensure_camera()
+        self.assertFalse(cam._started)
+        self.assertIsNone(cam._pc)
+        self.assertEqual(self.local_camera_calls, [
+            (0, C.START_CAMERA_PREVIEW), (0.6, C.SEND_SDP_TO_ROBOT), (1.2, C.STOP_CAMERA_PREVIEW)])
+        self.assertEqual(self.mqtt, [])
+
+    async def test_local_polling_is_bounded_and_spaced(self):
+        cam = self.v1_camera()
+        self.responses[C.GET_DEVICE_SDP] = [{"dev_sdp": "retry"}]
+        with self.assertRaisesRegex(RuntimeError, "never answered"):
+            await self.r.ensure_camera()
+        self.assertFalse(cam._started)
+        self.assertEqual([t for t, op in self.local_camera_calls if op == C.GET_DEVICE_SDP],
+                         [1.2, 1.8, 2.4, 3, 3.6, 4.2, 4.8, 5.4, 6, 6.6])
+        self.assertEqual(self.local_camera_calls[-1], (7.2, C.STOP_CAMERA_PREVIEW))
+        self.assertEqual(self.mqtt, [])
+
+    async def test_local_idle_stop_rechecks_subscribers_and_does_not_replay_timeout(self):
+        cam = self.v1_camera()
+        self.camera_ready(cam)
+        await self.r.ensure_camera()
+        cam.last_used = -200
+
+        async def join(delay):
+            await self.clock.sleep(delay)
+            self.viewer_queue = cam.subscribe()
+
+        self.r.cloud.sleep = join
+        with self.assertNoLogs(transport.LOG, level="INFO"), self.assertRaises(RoborockException):
+            await self.r.close_camera(idle=True)
+        self.assertTrue(cam.is_open)
+        cam.unsubscribe(self.viewer_queue)
+        self.responses[C.STOP_CAMERA_PREVIEW] = self.timeout
+        with self.assertRaises(RoborockException):
+            await self.r.close_camera()
+        self.lan.is_connected = False
+        with self.assertRaises(RuntimeError):
+            await self.r.close_camera()
+        self.assertTrue(cam.is_open)
+        self.assertEqual([op for _, op in self.local_camera_calls].count(C.STOP_CAMERA_PREVIEW), 1)
+        self.assertEqual(self.mqtt, [])
+        await cam.close_local()
+
+    async def test_local_job_during_gap_and_unknown_state_prevent_setup_and_stop(self):
+        cam = self.v1_camera()
+        self.fail_local.add(C.GET_STATUS)
+        with self.assertRaises(RoborockException):
+            await self.r.ensure_camera()
+        self.fail_local.clear()
+
+        async def begin(delay):
+            self.r.v1.status.state_name = "cleaning"
+            await self.clock.sleep(delay)
+
+        self.r.cloud.sleep = begin
+        with self.assertRaises(RoborockException):
+            await self.r.ensure_camera()
+        self.assertTrue(cam._started)
+        self.clock.now += 30
+        self.r.v1.status.state_name = None
+        await self.r.close()
+        self.assertEqual(self.local_camera_calls, [(0, C.START_CAMERA_PREVIEW)])
+        self.assertEqual(self.mqtt, [])
 
     async def test_connect_fallback_coalescing_and_map_gaps(self):
         channel = self.channel

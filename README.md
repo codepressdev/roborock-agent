@@ -79,7 +79,8 @@ The CLI and waker share one helper per `ROBOROCK_AGENT_HOME`. They wait for the 
 ## How it works
 
 - `python-roborock` connects to the robot over your local network or Roborock's cloud.
-- The camera is a WebRTC stream, signalled through Roborock's cloud, received with `aiortc`. The robot ignores large offers, so only IPv4 candidates are sent.
+- When the helper has a V1 connection to the robot on the local network, it starts and stops the camera over that connection. It uses only local IPv4 addresses for the robot's WebRTC offer and skips the TURN lookup. The robot and helper must be able to exchange video directly. Discovery and map reads can still use Roborock's cloud.
+- If there is no local connection at startup, the preview uses paced cloud signaling with STUN and TURN. Each preview keeps its original transport. If local setup fails, the helper waits 15 seconds before another attempt and never resends the camera password over the cloud as a fallback. If the local connection drops after the robot acknowledges a start, cleanup waits for a safe local connection.
 - `go-to` uses the robot's own go-to-point navigation; room targets are picked well inside the room's floor on the map.
 - The live viewer is an aiohttp server inside the helper: an MJPEG stream of the camera and a page polling status and the map. While it is open the camera stays on and the helper does not idle out; change the port with `ROBOROCK_AGENT_PORT` (default 8765).
 - Live video to a browser re-sends each robot frame on a separate WebRTC connection per viewer (`stream.py`). If the stream stalls while someone watches, the helper can restart it once the robot is idle.

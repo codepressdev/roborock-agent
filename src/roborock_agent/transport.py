@@ -1,4 +1,4 @@
-"""Pace V1 MQTT RPCs, including the ones python-roborock runs during connect."""
+"""Pace V1 MQTT RPCs and keep local camera signaling on the LAN."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import logging
 import math
 import time
 from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from roborock.devices.device_manager import (
 )
 from roborock.devices.rpc.v1_channel import RpcChannel, V1Channel
 from roborock.devices.traits import v1
+from roborock.devices.traits.v1.camera import CameraTrait
 from roborock.devices.transport.local_channel import create_local_session
 from roborock.devices.transport.mqtt_channel import MqttChannel
 from roborock.diagnostics import Diagnostics
@@ -35,6 +37,7 @@ from roborock.roborock_typing import RoborockCommand as C
 
 LOG = logging.getLogger(__name__)
 QUIET_S = 75
+LAN_CAMERA_GAP_S = 0.6
 MAP = C.GET_MAP_V1
 READS = {C.GET_NETWORK_INFO, C.APP_GET_INIT_STATUS, C.GET_STATUS, C.GET_ROOM_MAPPING, MAP}
 
@@ -63,7 +66,7 @@ class Scheduler:
         self.deadline, self.eligible = deadline, eligible
         self._slot = asyncio.Lock()
         self._pending = 0
-        self._checking = None
+        self._checking = set()
         self._reads: dict[str, asyncio.Task] = {}
         self._last = self._map = float("-inf")
         self._until = 0.0
@@ -96,9 +99,19 @@ class Scheduler:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
+    @contextmanager
+    def local_only(self):
+        """Keep a guard's status refresh from falling back to the cloud queue."""
+        task = asyncio.current_task()
+        self._checking.add(task)
+        try:
+            yield
+        finally:
+            self._checking.remove(task)
+
     async def run(self, op: str, send: Callable[[], Awaitable[Any]], *, immediate=False) -> Any:
         self.check()
-        if self._checking is asyncio.current_task():
+        if asyncio.current_task() in self._checking:
             # A final LAN state check failed. Don't recurse into our own queue.
             raise RoborockException("Local state unavailable.")
         if op not in READS:
@@ -133,12 +146,9 @@ class Scheduler:
                 if earliest > now:
                     await self.sleep(earliest - now)
                 self.check()
-                self._checking = asyncio.current_task()
-                try:
+                with self.local_only():
                     if not await self.eligible(op) or self.clock() > deadline:
                         raise RoborockException("Operation no longer available.")
-                finally:
-                    self._checking = None
                 return await self._dispatch(op, send)
             finally:
                 self._slot.release()
@@ -191,6 +201,35 @@ class PacedRpc:
                                         immediate=bool(self.local and method not in READS))
 
 
+class LocalCameraRpc:
+    """One shared preview serializes these calls. Never use adaptive fallback."""
+
+    def __init__(self, channel: AgentChannel):
+        self.channel = channel
+        self._next = 0.0
+
+    async def send_command(self, method, **kwargs):
+        scheduler = self.channel.scheduler
+        delay = self._next - scheduler.clock()
+        if delay > 0:
+            await scheduler.sleep(delay)
+        with scheduler.local_only():
+            if not await scheduler.eligible(method):
+                raise RoborockException("Camera operation no longer available.")
+        # A reconnect may have replaced the socket during pacing or the job check.
+        lan = self.channel._lan()
+        if lan is None:
+            raise RoborockException("Local camera connection unavailable.")
+        if method == C.START_CAMERA_PREVIEW:
+            LOG.info("lan start_camera_preview")
+        elif method == C.STOP_CAMERA_PREVIEW:
+            LOG.info("lan stop_camera_preview")
+        try:
+            return await lan.send_command(method, **kwargs)
+        finally:
+            self._next = scheduler.clock() + LAN_CAMERA_GAP_S
+
+
 class AgentChannel(V1Channel):
     """7.40 asks for a fresh mqtt_rpc_channel on every network lookup/reconnect."""
 
@@ -202,6 +241,11 @@ class AgentChannel(V1Channel):
 
     def _mqtt(self):
         return MqttRpc(lambda: [self._create_mqtt_rpc_strategy()], self._logger)
+
+    def local_camera(self) -> CameraTrait:
+        trait = CameraTrait()
+        trait._rpc_channel = LocalCameraRpc(self)
+        return trait
 
     @property
     def rpc_channel(self):
