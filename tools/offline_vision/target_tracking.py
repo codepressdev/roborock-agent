@@ -279,6 +279,10 @@ class Matcher:
     def match(self, image):
         rows = list(proposals(image, self.ref, self.scale))
         raw = classify(image, rows, self.model) if self.model else None
+        return self.associate(image, rows, raw)
+
+    def associate(self, image, rows, raw):
+        """Rank and track already scored proposals in causal order."""
         best, reason = rank(rows, self.scale, self.model, self.ref)
         mode = None
         if best and raw:
