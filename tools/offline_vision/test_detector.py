@@ -628,7 +628,12 @@ class Training(unittest.TestCase):
             self.assertFalse(any(i.startswith(("q", "l")) for i in seen))
             info = json.loads((self.root / name / "run.json").read_text())
             self.assertEqual(info["counts"]["test"]["images"], 3)
-            results.append((info["thresholds"], info["selection"]["per_size"][0]["history"]))
+            history = [
+                {k: v for k, v in h.items() if not k.endswith("_seconds")}
+                for h in info["selection"]["per_size"][0]["history"]
+            ]
+            # Same thresholds, tune history and fixture outputs (so same weights).
+            results.append((info["thresholds"], history, info["fixtures"]["npz_sha256"]))
         self.assertEqual(results[0], results[1])
         # The selector itself refuses anything but tune rows.
         tune = [r for r, _ in base if r["split"] == "tune"]
