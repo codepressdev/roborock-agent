@@ -1,6 +1,7 @@
 """Where roborock-agent keeps its private files: sign-in, camera pattern, room nicknames, images and the helper socket."""
 import os
 import pathlib
+import tempfile
 
 HOME = pathlib.Path(os.environ.get("ROBOROCK_AGENT_HOME", pathlib.Path.home() / ".roborock-agent")).expanduser()
 AUTH_FILE = HOME / "auth.json"
@@ -26,6 +27,34 @@ def write_private(path: pathlib.Path, text: str) -> None:
     ensure_home()
     path.write_text(text)
     os.chmod(path, 0o600)
+
+
+def read_camera_off(directory: pathlib.Path) -> list[str] | None:
+    """Presence means off, even if the list of recent offer hashes is empty."""
+    try:
+        return (directory / "camera-off").read_text(encoding="ascii").splitlines()
+    except FileNotFoundError:
+        return None
+
+
+def write_camera_off(directory: pathlib.Path, offers: list[str]) -> None:
+    # The helper owns this home's private run directory. Publish only a complete
+    # file, created with mode 0600 even if the process umask is permissive.
+    temp = tempfile.NamedTemporaryFile(dir=directory, delete=False)
+    path = pathlib.Path(temp.name)
+    try:
+        with temp as f:
+            f.write("\n".join(offers).encode("ascii"))
+            f.flush()
+            os.fsync(f.fileno())
+        path.replace(directory / "camera-off")
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def clear_camera_off(directory: pathlib.Path) -> None:
+    (directory / "camera-off").unlink(missing_ok=True)
+
 
 VIEWER_PORT = int(os.environ.get("ROBOROCK_AGENT_PORT", "8765"))
 

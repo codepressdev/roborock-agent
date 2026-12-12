@@ -1,7 +1,7 @@
 """Live viewer: a page on this machine showing the robot's camera, map, status and the agent's recent commands.
 
-Served by the background helper on 127.0.0.1 only (never on the network). While a page is open the camera
-stays on and the helper does not quit for idleness.
+Served by the background helper on 127.0.0.1 only (never on the network). An open page keeps the helper
+alive, but its automatic retries cannot undo camera-off.
 """
 
 from __future__ import annotations
@@ -126,6 +126,7 @@ class Viewer:
 
     async def stream(self, request: web.Request) -> web.StreamResponse:
         """MJPEG stream of the robot camera; keeps the camera on while connected."""
+        generation = self.robot.camera_generation
         self._viewer_joined()
         try:
             await self.robot.ensure_camera()
@@ -141,9 +142,9 @@ class Viewer:
         last = -1
         try:
             await resp.prepare(request)
-            while True:
+            while self.robot.camera_current(generation):
                 if self.robot.camera_stalled():
-                    await self.robot.ensure_camera()
+                    await self.robot.ensure_camera(generation=generation)
                 cam.last_used = self.last_seen = time.monotonic()
                 if cam.frame_no != last and (jpg := cam.latest_jpeg()):
                     last = cam.frame_no
@@ -160,7 +161,7 @@ class Viewer:
 
     async def snapshot(self, _request: web.Request) -> web.Response:
         cam = self.robot.camera
-        jpg = cam.latest_jpeg() if cam and cam.is_open else None
+        jpg = cam.latest_jpeg() if cam and cam.is_open and not self.robot.camera_suppressed else None
         if jpg is None:
             return web.Response(status=404, text="Camera is off.")
         return web.Response(body=jpg, content_type="image/jpeg")

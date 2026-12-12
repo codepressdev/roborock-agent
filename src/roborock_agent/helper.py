@@ -62,6 +62,8 @@ class Helper:
         if cmd == "ping":
             return "pong"
         if cmd == "watch":
+            if r.camera and r.camera_suppressed:
+                await r.ensure_camera(explicit=True)
             return {"url": f"http://127.0.0.1:{self.viewer.port}/", "note": "Live camera, map and agent commands. Local to this machine only.",
                     "roborock_live": "connected" if self.cloud else "not set up"}
         if cmd == "status":
@@ -78,7 +80,10 @@ class Helper:
             path.write_bytes(await r.look())
             return {"image": str(path)}
         if cmd == "camera-off":
-            await r.close_camera()
+            try:
+                await r.close_camera()
+            finally:
+                await self.stream.drop_stale()
             return {"camera": "off"}
         if cmd == "go-to":
             return await r.go_to(room=a.get("room"), x=a.get("x"), y=a.get("y"))

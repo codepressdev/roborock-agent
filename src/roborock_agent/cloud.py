@@ -99,9 +99,19 @@ class CloudLink:
         if age is not None and age < VIEWER_ACTIVE_S:
             self.viewer_at = max(self.viewer_at, time.monotonic() - age)
 
-    async def _answer(self, offer: dict[str, Any]) -> None:
+    async def _answer(self, offer: dict[str, Any], generation: int | None = None) -> None:
+        if generation is None:
+            generation = self.robot.camera_generation
+        offer_id = offer.get("id")
+        if type(offer_id) not in (str, int) or not str(offer_id).strip():
+            return
         try:
-            pc = await self.stream.answer(offer["sdp"])
+            if not self.robot.claim_offer(offer_id, generation):
+                return
+            sdp = offer.get("sdp")
+            if not isinstance(sdp, str) or not sdp.strip():
+                raise ValueError("Missing video offer.")
+            pc = await self.stream.answer(sdp, generation=generation)
         except Exception:
             seconds = self.robot.cloud.retry_s
             reason = f"Cloud busy. Retrying in {seconds} s." if seconds else "Camera unavailable."
@@ -112,7 +122,8 @@ class CloudLink:
         except BaseException:
             await self.stream.drop(pc)
             raise
-        self.viewer.record("live-video", {"viewer": "Roborock Live"}, True)
+        if self.robot.camera_current(generation):
+            self.viewer.record("live-video", {"viewer": "Roborock Live"}, True)
 
     async def _push_status(self) -> None:
         body = {"status": await self.robot.status(), "activity": list(self.viewer.activity)}
@@ -125,17 +136,22 @@ class CloudLink:
             await self._call("POST", "/ingest", {"map_png_b64": base64.b64encode(snap.png).decode()})
             self._sent["map"] = snap.captured
 
-    async def _push_still(self) -> None:
+    async def _push_still(self, generation: int | None = None) -> None:
+        if generation is None:
+            generation = self.robot.camera_generation
+        if not self.robot.camera_current(generation):
+            return
         try:
-            await self.robot.ensure_camera()
+            await self.robot.ensure_camera(generation=generation)
         finally:
             self._still_after = time.monotonic() + STILL_EVERY_S
-        cam = self.robot.camera
-        number = cam.frame_no
-        if number != self._frame and (jpeg := cam.latest_jpeg()):
-            await self._call("POST", "/ingest", {"camera_jpeg_b64": base64.b64encode(jpeg).decode()})
-            self._frame = number
-            self._sent["still"] = time.monotonic()
+        async with self.robot.camera_publication(generation) as current:
+            cam = self.robot.camera
+            number = cam.frame_no
+            if current and number != self._frame and (jpeg := cam.latest_jpeg()):
+                await self._call("POST", "/ingest", {"camera_jpeg_b64": base64.b64encode(jpeg).decode()})
+                self._frame = number
+                self._sent["still"] = time.monotonic()
 
     def _schedule(self, key, operation, *args) -> None:
         if key in self._work:
@@ -155,18 +171,20 @@ class CloudLink:
         now = time.monotonic()
         if now - self._sent.get("status", float("-inf")) >= STATUS_EVERY_S:
             self._schedule("status", self._push_status)
-        if self.robot.camera and now >= self._still_after:
-            self._schedule("still", self._push_still)
+        if self.robot.camera and not self.robot.camera_suppressed and now >= self._still_after:
+            self._schedule("still", self._push_still, self.robot.camera_generation)
         if not self.robot.cloud.retry_s:
             self._schedule("map", self._push_map)
 
     async def _run(self) -> None:
         while True:
             try:
+                generation = self.robot.camera_generation
                 poll = await self._call("GET", "/helper/poll")
                 self._note_viewer(poll)
                 for offer in poll.get("offers", []):
-                    self._schedule("offer-" + str(offer["id"]), self._answer, offer)
+                    if isinstance(offer, dict):
+                        self._schedule("offer-" + str(offer.get("id")), self._answer, offer, generation)
             except Exception:
                 LOG.info("helper poll failed")
             await asyncio.sleep(POLL_ACTIVE_S if self.app_open else POLL_IDLE_S)

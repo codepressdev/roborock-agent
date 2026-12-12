@@ -19,6 +19,8 @@ from aiortc import (
     RTCSessionDescription,
     VideoStreamTrack,
 )
+from aiortc.mediastreams import MediaStreamError
+from aiortc.sdp import SessionDescription
 
 from .robot import Robot
 
@@ -47,18 +49,23 @@ class RobotVideoTrack(VideoStreamTrack):
     def __init__(self, robot: Robot) -> None:
         super().__init__()
         self.robot = robot
+        self.generation = robot.camera_generation
         self.queue = robot.camera.subscribe()
 
     async def recv(self):  # noqa: ANN201
         while True:
+            if self.readyState != "live" or not self.robot.camera_current(self.generation):
+                raise MediaStreamError
             try:
                 frame = await asyncio.wait_for(self.queue.get(), STALL_S)
+                if frame is None or not self.robot.camera_current(self.generation):
+                    raise MediaStreamError
                 break
             except asyncio.TimeoutError:
                 if self.robot.job_running():
                     continue  # never restart the camera mid-job; the browser keeps the last frame meanwhile
                 try:
-                    await self.robot.ensure_camera()
+                    await self.robot.ensure_camera(generation=self.generation)
                 except Exception:
                     LOG.info("waiting for camera recovery")
         self.robot.camera.last_used = time.monotonic()
@@ -82,10 +89,20 @@ class StreamServer:
     def viewers(self) -> int:
         return sum(1 for pc in self.peers if pc.connectionState in ("new", "connecting", "connected"))
 
-    async def answer(self, offer_sdp: str) -> RTCPeerConnection:
+    async def answer(self, offer_sdp: str, *, generation: int | None = None) -> RTCPeerConnection:
         """Each offer owns only its outgoing peer and subscription."""
-        if self.robot.camera is None:
-            raise RuntimeError("No camera.")
+        if self.robot.camera_suppressed:
+            # Only a claimed offer can reopen. aiortc otherwise discovers a
+            # missing fingerprint late, when the DTLS connection starts.
+            if generation is None or not any(
+                media.kind == "video" and media.dtls and media.dtls.fingerprints
+                for media in SessionDescription.parse(offer_sdp).media
+            ):
+                raise ValueError("Incomplete video offer.")
+        if generation is None:
+            generation = self.robot.camera_generation
+        if self.robot.camera is None or generation != self.robot.camera_generation:
+            raise RuntimeError("Camera unavailable.")
         pc = RTCPeerConnection(RTCConfiguration(iceServers=ICE_SERVERS))
         track = self.peers[pc] = RobotVideoTrack(self.robot)
 
@@ -98,11 +115,22 @@ class StreamServer:
             await pc.setRemoteDescription(RTCSessionDescription(sdp=offer_sdp, type="offer"))
             if not any(t.kind == "video" for t in pc.getTransceivers()):
                 raise ValueError("The browser did not ask for video.")
-            pc.addTrack(track)
-            async with asyncio.TaskGroup() as group:
-                group.create_task(self.robot.ensure_camera())
-                group.create_task(self._gather_candidates(pc))
-            if pc not in self.peers:
+            sender = pc.addTrack(track)
+            if self.robot.camera_suppressed:
+                # A video m-line alone can be inactive, rejected or send-only.
+                # Require a negotiated outgoing video track before reopening.
+                await self._gather_candidates(pc)
+                if pc not in self.peers or not any(
+                    t.kind == "video" and t.sender is sender and t.currentDirection in ("sendonly", "sendrecv")
+                    for t in pc.getTransceivers()
+                ):
+                    raise ValueError("The browser cannot receive video.")
+                await self.robot.ensure_camera(explicit=True, generation=generation)
+            else:
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(self.robot.ensure_camera(generation=generation))
+                    group.create_task(self._gather_candidates(pc))
+            if pc not in self.peers or not self.robot.camera_current(generation):
                 raise RuntimeError("Viewer disconnected.")
         except BaseException:
             await self.drop(pc)
@@ -123,6 +151,11 @@ class StreamServer:
         if track := self.peers.pop(pc, None):
             track.stop()
             await pc.close()
+
+    async def drop_stale(self) -> None:
+        for pc, track in list(self.peers.items()):
+            if track.generation != self.robot.camera_generation:
+                await self.drop(pc)
 
     async def close(self) -> None:
         for pc in list(self.peers):

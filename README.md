@@ -68,7 +68,17 @@ A write already in progress can delay `stop`. A connection failure or cloud rate
 1. Save the backend's address and token: `roborock-agent cloud --url https://…/proxy`, then `roborock-agent cloud --token-stdin` (or write `ROBOROCK_LIVE_URL` and `ROBOROCK_LIVE_TOKEN` into `~/.roborock-agent/cloud.env`).
 2. Run the waker at login: `roborock-agent service install` (launchd on macOS, a systemd user service on Linux; on Windows, which is not supported for the waker, run `roborock-agent serve` yourself).
 
-Opening the page wakes the helper, which connects to the robot and turns on the camera. Video goes straight from your machine to the browser over WebRTC at the camera's own rate (about 12 frames a second on a Qrevo Edge); the backend only passes the handshake, status, map and a still picture. Networks that block direct connections (some phone carriers) fall back to the still picture. The waker makes one small request every few seconds and never talks to the robot.
+Opening the page wakes the helper, which connects to the robot and normally turns on the camera. Video goes straight from your machine to the browser over WebRTC at the camera's own rate (about 12 frames a second on a Qrevo Edge); the backend only passes the handshake, status, map and a still picture. Networks that block direct connections (some phone carriers) fall back to the still picture. The waker makes one small request every few seconds and never talks to the robot.
+
+### What camera-off does
+
+`roborock-agent camera-off` ends the shared preview and prevents background restarts, even if the preview was already closed. A private marker in this agent home survives helper restarts. Status and maps still work. Live polls, fallback stills, old peers and automatic local stream retries cannot turn the camera back on. Previously delivered images can remain visible and cannot be recalled. An ordinary idle timeout leaves automatic recovery enabled.
+
+- To resume locally, run `roborock-agent look` or `roborock-agent watch` again. This includes `watch --no-open`. Reloading the local viewer alone cannot reopen the camera.
+- A new valid Live video offer can also resume the preview. The helper sees only an offer ID and SDP. It ignores offers from polls already in flight at shutdown and remembers the most recent 512 offer IDs as hashes across camera-off. An older pending offer first seen afterward can look new. Opening the page, a cloud-busy retry, or up to two retries after unclaimed offers expire (30 seconds each) can produce new IDs without a person pressing Start. Close Live viewers if you want to avoid these requests.
+- Reopening requires a safe idle state and a successful preview start. If a job or unknown state prevents a stop, the command reports failure. If saving the marker fails, the running helper keeps the camera off, but a restart may lose that protection. Retry `camera-off` after fixing storage.
+
+Use an updated CLI and helper together. Older helpers ignore the marker and can restart video on polls. Close viewers before rolling back.
 
 ## Refresh and recovery
 
@@ -86,7 +96,7 @@ The CLI and waker share one helper per `ROBOROCK_AGENT_HOME`. They wait for the 
 - When the helper has a V1 connection to the robot on the local network, it starts and stops the camera over that connection. It uses only local IPv4 addresses for the robot's WebRTC offer and skips the TURN lookup. The robot and helper must be able to exchange video directly. Discovery and map reads can still use Roborock's cloud.
 - If there is no local connection at startup, the preview uses paced cloud signaling with STUN and TURN. Each preview keeps its original transport. If local setup fails, the helper waits 15 seconds before another attempt and never resends the camera password over the cloud as a fallback. If the local connection drops after the robot acknowledges a start, cleanup waits for a safe local connection.
 - `go-to` uses the robot's own go-to-point navigation; room targets are picked well inside the room's floor on the map.
-- The live viewer is an aiohttp server inside the helper: an MJPEG stream of the camera and a page polling status and the map. While it is open the camera stays on and the helper does not idle out; change the port with `ROBOROCK_AGENT_PORT` (default 8765).
+- The live viewer is an aiohttp server inside the helper: an MJPEG stream of the camera and a page polling status and the map. While it is open the helper does not idle out and the camera stays on unless explicitly closed. Change the port with `ROBOROCK_AGENT_PORT` (default 8765).
 - Live video to a browser re-sends each robot frame on a separate WebRTC connection per viewer (`stream.py`). If the stream stalls while someone watches, the helper can restart it once the robot is idle.
 - Coverage compares the cleaning path the robot reports with the floor cells of the rectangle.
 
