@@ -80,10 +80,11 @@ SOURCES = {
             status=ALLOWED,
             license="CC BY 4.0 (record); per-image licenses vary",
             terms=(
-                "Zenodo record 3587843 is CC BY 4.0. Per-image license fields: "
-                "715 none, 466 ODbL (OpenLitterMap), 319 CC. The build keeps "
-                "only images with an explicit ODbL or CC license unless "
-                "--taco-all is passed. Attribute TACO when reporting."
+                "Zenodo record 3587843 is CC BY 4.0. Per-image license strings: "
+                "715 none, 466 'ODBL (c) OpenLitterMap & Contributors', 319 "
+                "'CC'. The build keeps only the 785 images with an explicit "
+                "ODbL or CC license unless --taco-all is passed. Attribute TACO "
+                "when reporting."
             ),
             homepage="https://zenodo.org/records/3587843",
             url="https://zenodo.org/records/3587843/files/TACO.zip?download=1",
@@ -91,6 +92,8 @@ SOURCES = {
             hosts=("zenodo.org",),
             size=2_719_810_615,
             md5="e9149407d883e21a8d224feef8210920",
+            # Recorded by the Orchestrator from the first fetch on 2026-12-12.
+            sha256="51cd6b009cac1e94decf058e470b1fef64148f9c89923d96dcd54d4db61ceae9",
             labels="COCO JSON boxes and polygon masks of litter items.",
             viewpoint="Handheld, mostly outdoor litter photos.",
             citation=(

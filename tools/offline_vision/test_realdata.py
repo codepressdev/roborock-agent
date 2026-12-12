@@ -97,18 +97,38 @@ def hd10k_members(dup=False):
     return m
 
 
+ODBL = "ODBL (c) OpenLitterMap & Contributors"
+SCENES = [
+    "Clean",
+    "Indoor, Man-made",
+    "Pavement",
+    "Sand, Dirt, Pebbles",
+    "Trash",
+    "Vegetation",
+    "Water",
+]
+TACO_JUNK = {  # name: skip reason
+    "TACO/.git/config": "hidden",
+    "TACO/.git/objects/ab/cdef0123": "hidden",
+    "TACO/data/.ipynb_checkpoints/demo.json": "hidden",
+    "TACO/data/.DS_Store": "hidden",
+    "TACO/detector/detector.py": "outside_allow_list",
+    "TACO/detector/models/config.json": "outside_allow_list",
+    "TACO/data/batch_1/annotations.json": "outside_allow_list",
+    "TACO/README.md": "outside_allow_list",
+    "__MACOSX/TACO/._data": "appledouble",
+}
+
+
 def coco_members():
-    licenses = [
-        {"id": 1, "name": "ODbL v1.0", "url": "https://opendatacommons.org/licenses/odbl/"},
-        {"id": 2, "name": "CC BY 4.0", "url": "https://creativecommons.org/licenses/by/4.0/"},
-        {"id": 3, "name": "", "url": ""},
-    ]
+    """TACO-shaped: empty `licenses`, per-image license strings, scene tags."""
     images, anns, m = [], [], {}
-    plan = [  # batch, license
-        (1, 1), (1, None), (2, 2), (2, 3), (3, 1), (3, 1), (4, 2), (5, 1), (5, None),
+    plan = [  # batch, per-image license
+        (1, ODBL), (1, None), (2, "CC"), (2, "All rights reserved"), (3, ODBL),
+        (3, ODBL), (4, "CC"), (5, ODBL), (5, None), (6, 2),
     ]
     for i, (batch, lic) in enumerate(plan, 1):
-        file_name = f"batch_{batch}/{i:06d}.jpg"
+        file_name = f"batch_{batch}/{i:06d}.{'JPG' if batch == 6 else 'jpg'}"
         m[f"TACO/data/{file_name}"] = jpeg(100 + i)
         images.append(
             {"id": i, "width": W, "height": H, "file_name": file_name, "license": lic}
@@ -117,7 +137,7 @@ def coco_members():
             {
                 "id": i,
                 "image_id": i,
-                "category_id": 7,
+                "category_id": 8 if i == 3 else 7,
                 "bbox": [10, 10, 30, 20],
                 "segmentation": [[12, 11, 40, 11, 40, 30, 12, 30]],
                 "iscrowd": 0,
@@ -128,12 +148,25 @@ def coco_members():
     )
     doc = {
         "info": {},
-        "licenses": licenses,
+        "licenses": [],
         "images": images,
         "annotations": anns,
-        "categories": [{"id": 7, "name": "Bottle cap", "supercategory": "Bottle cap"}],
+        "categories": [
+            {"id": 7, "name": "Bottle cap", "supercategory": "Bottle cap"},
+            {"id": 8, "name": "Food waste", "supercategory": "Food waste"},
+        ],
+        "scene_categories": [{"id": i, "name": n} for i, n in enumerate(SCENES)],
+        "scene_annotations": [
+            {"image_id": 1, "background_ids": [1]},
+            {"image_id": 1, "background_ids": [2]},
+            {"image_id": 3, "background_ids": [7]},
+            {"image_id": 5, "background_ids": [1, 5]},
+        ],
     }
+    # A COCO-style integer license id resolves through `licenses`.
+    doc["licenses"] = [{"id": 2, "name": "CC BY 4.0", "url": ""}]
     m["TACO/data/annotations.json"] = json.dumps(doc).encode()
+    m.update({k: b"never extracted" for k in TACO_JUNK})
     return m
 
 
@@ -544,25 +577,123 @@ class HD10K(Temp):
             self.build_hd10k(members, out="badmask")
 
 
-class TACO(Temp):
-    def run_taco(self, out, taco_all=False):
-        path, pin = self.archive(coco_members())
+class Masks(Temp):
+    """The three real mask kinds: binary RGB, empty grayscale and soft-edged RGB."""
+
+    def parse(self, image):
+        path = self.tmp / "mask.png"
+        path.write_bytes(png(image))
+        notes = realdata.Counter()
+        objects, ignore = realdata.liquid_boxes(path, W, H, "mask.png", notes)
+        return [o["box"] for o in objects], [i["box"] for i in ignore], notes
+
+    def test_binary_rgb_mask(self):
+        mask = np.zeros((H, W, 3), np.uint8)
+        mask[10:20, 10:20, 2] = 255
+        self.assertEqual(self.parse(mask)[:2], ([[10.0, 10.0, 20.0, 20.0]], []))
+
+    def test_empty_grayscale_mask(self):
+        objects, ignore, notes = self.parse(np.zeros((H, W), np.uint8))
+        self.assertEqual((objects, ignore), ([], []))
+        self.assertEqual(notes["gray_empty_masks"], 1)
+
+    def test_soft_edges_become_ignore_boxes(self):
+        mask = np.zeros((H, W, 3), np.uint8)
+        mask[18:32, 18:32, 2] = 60  # soft ring
+        mask[20:30, 20:30, 2] = 255  # liquid core
+        mask[21, 21, 2] = 128  # threshold is liquid
+        mask[70:75, 70:75, 2] = 127  # soft-only blob: uncertain, not liquid
+        objects, ignore, notes = self.parse(mask)
+        self.assertEqual(objects, [[20.0, 20.0, 30.0, 30.0]])
+        self.assertEqual(ignore, [[18.0, 18.0, 32.0, 32.0], [70.0, 70.0, 75.0, 75.0]])
+        self.assertEqual(notes["soft_edge_masks"], 1)
+
+    def test_other_masks_are_refused(self):
+        gray = np.zeros((H, W), np.uint8)
+        gray[5, 5] = 255
+        green = np.zeros((H, W, 3), np.uint8)
+        green[10:20, 10:20] = (0, 1, 255)
+        blue = np.zeros((H, W, 3), np.uint8)
+        blue[3, 3, 0] = 9
+        rgba = np.zeros((H, W, 4), np.uint8)
+        for image, message in (
+            (gray, "nonzero single-channel"),
+            (green, "G and B must be 0"),
+            (blue, "G and B must be 0"),
+            (rgba, "RGBA refused"),
+            (np.zeros((H + 1, W, 3), np.uint8), "size differs"),
+        ):
+            with self.assertRaisesRegex(ValueError, message):
+                self.parse(image)
+
+    def test_soft_only_test_frame_is_not_clean(self):
+        members = hd10k_members()
+        rec, chunk = TEST[1][:2]
+        stem = name(rec, chunk, NS)
+        soft = np.zeros((H, W, 3), np.uint8)
+        soft[40:44, 40:44, 2] = 90
+        members[f"{TOP}test/liquid_dirts_masks/scene_1/{stem}.png"] = png(soft)
+        rec, chunk = TRAIN_LIQUID[1][:2]
+        stem2 = name(rec, chunk, NS + 6)
+        members[f"{TOP}train/liquid_dirts/liquid_dirts_masks/scene_1/{stem2}.png"] = png(
+            np.zeros((H, W), np.uint8)
+        )
         with patch("sys.stdout", io.StringIO()):
-            root, key = realdata.build("taco", path, pin, self.outer / out, taco_all=taco_all)
+            root, key = self.build_hd10k(members)
+        rows = {Path(r["path"]).stem: r for r in realdata.load(root, key)}
+        frame = rows[stem]
+        self.assertEqual(frame["objects"], [])
+        self.assertEqual(frame["ignore"], [{"class": "liquid_stain", "box": [40.0, 40.0, 44.0, 44.0]}])
+        self.assertEqual(frame["present"], {"litter": False, "liquid_stain": "unknown"})
+        self.assertEqual(frame["clean"], "unknown")
+        self.assertEqual(rows[stem2]["present"], {"litter": "unknown", "liquid_stain": "unknown"})
+        notes = json.loads((root / "manifest.json").read_bytes())["notes"]
+        self.assertEqual((notes["soft_edge_masks"], notes["gray_empty_masks"]), (1, 1))
+
+
+class TACO(Temp):
+    def run_taco(self, out, **kw):
+        path, pin = self.archive(coco_members())
+        unpinned = registry.SOURCES["taco"]._replace(sha256="")
+        with patch.dict(registry.SOURCES, {"taco": unpinned}), patch("sys.stdout", io.StringIO()):
+            root, key = realdata.build("taco", path, pin, self.outer / out, **kw)
         return list(realdata.load(root, key)), json.loads((root / "manifest.json").read_bytes())
+
+    def test_registry_pin_is_enforced(self):
+        path, pin = self.archive(coco_members())
+        with self.assertRaisesRegex(ValueError, "registry pin"):
+            realdata.build("taco", path, pin, self.outer / "pinned")
+        self.assertFalse((self.outer / "pinned").exists())
 
     def test_license_filter_keeps_explicit_licenses_and_counts(self):
         rows, manifest = self.run_taco("taco")
         licenses = manifest["notes"]["licenses"]
-        self.assertEqual(licenses["kept"], {"CC BY 4.0": 2, "ODbL v1.0": 4})
-        self.assertEqual(licenses["dropped"], {"none": 2, "unnamed": 1})
-        self.assertEqual(len(rows), 6)
-        self.assertTrue(all(r["license"] in ("CC BY 4.0", "ODbL v1.0") for r in rows))
+        self.assertEqual(licenses["kept"], {"CC": 2, "CC BY 4.0": 1, ODBL: 4})
+        self.assertEqual(licenses["dropped"], {"All rights reserved": 1, "none": 2})
+        self.assertEqual(len(rows), 7)
+        self.assertTrue(all(r["license"] in ("CC", "CC BY 4.0", ODBL) for r in rows))
         everything, manifest = self.run_taco("all", taco_all=True)
-        self.assertEqual(len(everything), 9)
+        self.assertEqual(len(everything), 10)
         self.assertEqual(manifest["notes"]["licenses"]["dropped"], {})
 
-    def test_coco_boxes_groups_and_split(self):
+    def test_allow_list_skips_and_counts_everything_else(self):
+        _, manifest = self.run_taco("taco")
+        skipped = manifest["archive"]["skipped"]
+        for reason in ("hidden", "outside_allow_list", "appledouble"):
+            self.assertEqual(
+                skipped[reason], sum(v == reason for v in TACO_JUNK.values()), reason
+            )
+        data = self.outer / "taco" / "data"
+        extracted = sorted(p.relative_to(data).as_posix() for p in data.rglob("*") if p.is_file())
+        self.assertEqual(len(extracted), 11)
+        self.assertIn("TACO/data/annotations.json", extracted)
+        self.assertTrue(all(p.lower().endswith((".jpg", ".json")) for p in extracted))
+        # The decoy per-batch subset stays in the archive.
+        self.assertFalse((data / "TACO" / "data" / "batch_1" / "annotations.json").exists())
+        self.assertFalse((data / "TACO" / "detector").exists())
+        self.assertFalse((data / "TACO" / ".git").exists())
+
+    def test_coco_boxes_groups_split_and_food_waste(self):
         rows, manifest = self.run_taco("taco")
         first = next(r for r in rows if r["path"].endswith("000001.jpg"))
         boxes = sorted((o["box"], o["mask_derived"]) for o in first["objects"])
@@ -572,12 +703,33 @@ class TACO(Temp):
         self.assertEqual(first["present"], {"litter": True, "liquid_stain": "unknown"})
         self.assertEqual(first["group"], "taco:batch_1")
         self.assertEqual(first["orientation"], "exif")
+        food = next(r for r in rows if r["path"].endswith("000003.jpg"))
+        self.assertEqual([(o["class"], o["source_class"]) for o in food["objects"]], [("litter", "Food waste")])
+        # TACO has no negatives: no class is ever known absent, nothing is clean.
+        for r in rows:
+            self.assertNotIn(False, r["present"].values())
+            self.assertIsNot(r["clean"], True)
+            self.assertEqual(r["present"]["liquid_stain"], "unknown")
+        self.assertTrue(any(r["path"].endswith(".JPG") for r in rows))
         owners = {}
         for r in rows:
             self.assertEqual(owners.setdefault(r["group"], r["split"]), r["split"])
         self.assertEqual(set(owners.values()), {"train", "tune", "test"})
         self.assertEqual(manifest["splits"]["unit"], "batch folder")
         self.assertEqual(realdata.image(first).shape, (H, W, 3))
+
+    def test_scene_tags_and_indoor_filter(self):
+        rows, manifest = self.run_taco("taco")
+        tags = {Path(r["path"]).stem: r["scene_tags"] for r in rows}
+        self.assertEqual(tags["000001"], ["Indoor, Man-made", "Pavement"])
+        self.assertEqual(tags["000003"], ["unknown"])  # undefined scene id 7
+        self.assertEqual(tags["000005"], ["Indoor, Man-made", "Vegetation"])
+        self.assertEqual(tags["000006"], [])
+        self.assertEqual(manifest["notes"]["scene_undefined_ids"], 1)
+        indoor, manifest = self.run_taco("indoor", taco_scene="indoor")
+        self.assertEqual(sorted(Path(r["path"]).stem for r in indoor), ["000001", "000005"])
+        self.assertEqual(manifest["notes"]["scene_filter_dropped"], 5)
+        self.assertEqual(manifest["options"]["taco_scene"], "indoor")
 
 
 class Pack(Temp):

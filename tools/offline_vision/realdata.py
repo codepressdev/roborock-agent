@@ -74,6 +74,7 @@ ROW_KEYS = {
     "ignore",
     "present",
     "clean",
+    "scene_tags",
 }
 OBJECT_KEYS = {"class", "box", "area", "bin", "mask_derived", "source_class"}
 SOURCES = ("realdata", "realdata_sources", "localio", "review_packet", "family_pack")
@@ -218,7 +219,26 @@ def member_parts(info):
     return parts
 
 
-def plan(infos):
+def allow_hd10k(parts):
+    """Only files under train/ or test/, at the root or under one top folder."""
+    return any(len(parts) > i + 1 and parts[i] in ("train", "test") for i in (0, 1))
+
+
+def allow_taco(parts):
+    """Only TACO/data images and the top-level TACO/data/annotations.json."""
+    for i in (0, 1):
+        if len(parts) > i + 1 and parts[i] == "data":
+            rest = parts[i + 1 :]
+            return rest == ["annotations.json"] or (
+                len(rest) > 1 and os.path.splitext(rest[-1])[1].lower() in IMAGES
+            )
+    return False
+
+
+ALLOW = {"hd10k": allow_hd10k, "taco": allow_taco}
+
+
+def plan(infos, allow=allow_hd10k):
     """Check every member before anything is written; return members to extract."""
     if len(infos) > MAX_MEMBERS:
         fail(f"{len(infos)} members exceed the limit {MAX_MEMBERS}")
@@ -245,8 +265,10 @@ def plan(infos):
             fail(f"archive expands beyond {MAX_TOTAL} bytes")
         if "__MACOSX" in parts or parts[-1].startswith("._"):
             skipped["appledouble"] += 1
-        elif parts[-1].startswith("."):
+        elif any(p.startswith(".") for p in parts):
             skipped["hidden"] += 1
+        elif not allow(parts):
+            skipped["outside_allow_list"] += 1
         elif os.path.splitext(parts[-1])[1].lower() not in EXTRACT:
             skipped[os.path.splitext(parts[-1])[1].lower() or "none"] += 1
         else:
@@ -278,7 +300,7 @@ def write_member(archive, info, parts, dest):
         fail(f"member shorter than declared: {info.filename!r}")
 
 
-def extract(archive, pin, dest):
+def extract(archive, pin, dest, allow=allow_hd10k):
     """Verify the archive pin, then extract safe members into the fresh `dest`."""
     if not HEX.fullmatch(pin or ""):
         fail("--sha256 must be 64 lowercase hex digits")
@@ -294,7 +316,7 @@ def extract(archive, pin, dest):
             fail("archive SHA-256 does not match the pin; nothing extracted")
         f.seek(0)
         with zipfile.ZipFile(f) as z:
-            keep, skipped = plan(z.infolist())
+            keep, skipped = plan(z.infolist(), allow)
             dest = Path(os.path.realpath(dest))
             for info, parts in keep:
                 write_member(z, info, parts, dest)
@@ -373,35 +395,54 @@ def yolo_boxes(path, width, height, rel):
     return objects
 
 
-def liquid_boxes(path, width, height, rel):
+def liquid_boxes(path, width, height, rel, notes):
+    """Objects for R >= 128 components and ignore boxes for their soft edges.
+
+    Accepted masks: RGB with G = B = 0 everywhere, or all-zero single-channel
+    (an empty mask). Each 8-connected component of R > 0 yields one object
+    box around its R >= 128 pixels and, when it has 0 < R < 128 pixels, one
+    ignore box around the whole component. A soft-only component is ignored.
+    """
     mask = cv.imdecode(
         np.frombuffer(read_bytes(path, MAX_IMAGE), np.uint8), cv.IMREAD_UNCHANGED
     )
-    if mask is None or mask.ndim != 3 or mask.shape[2] not in (3, 4):
-        fail(f"{rel}: liquid mask must be an RGB PNG")
-    if mask.shape[:2] != (height, width):
-        fail(f"{rel}: mask size differs from its image")
+    if mask is None:
+        fail(f"{rel}: undecodable liquid mask")
     if mask.dtype != np.uint8:
         fail(f"{rel}: 8-bit mask required")
+    if mask.shape[:2] != (height, width):
+        fail(f"{rel}: mask size differs from its image")
+    if mask.ndim == 2 or (mask.ndim == 3 and mask.shape[2] == 1):
+        if mask.any():
+            fail(f"{rel}: nonzero single-channel liquid mask")
+        notes["gray_empty_masks"] += 1
+        return [], []
+    if mask.ndim != 3 or mask.shape[2] != 3:
+        fail(f"{rel}: liquid mask must be RGB (RGBA refused)")
     b, g, r = mask[..., 0], mask[..., 1], mask[..., 2]
-    liquid = (b == 0) & (g == 0) & (r == 255)
-    background = (b == 0) & (g == 0) & (r == 0)
-    if not (liquid | background).all():
-        fail(f"{rel}: mask colours other than [0,0,0] and [255,0,0]")
-    count, _, stats, _ = cv.connectedComponentsWithStats(
-        liquid.astype(np.uint8), connectivity=8
-    )
-    return [
-        make_object(
-            "liquid_stain",
-            (x, y, x + w, y + h),
-            width,
-            height,
-            True,
-            "liquid_dirts",
-        )
-        for x, y, w, h, _ in stats[1:count].tolist()
-    ]
+    if b.any() or g.any():
+        fail(f"{rel}: mask colours other than red (G and B must be 0)")
+    hard = r >= 128
+    soft = (r > 0) & ~hard
+    if soft.any():
+        notes["soft_edge_masks"] += 1
+    count, ids = cv.connectedComponents((r > 0).astype(np.uint8), connectivity=8)
+    objects, ignore = [], []
+    for k in range(1, count):
+        part = ids == k
+        for pixels, target in ((part & hard, objects), (part & soft, ignore)):
+            if not pixels.any():
+                continue
+            box_of = part if target is ignore else pixels
+            ys, xs = np.nonzero(box_of)
+            box = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+            if target is objects:
+                objects.append(
+                    make_object("liquid_stain", box, width, height, True, "liquid_dirts")
+                )
+            else:
+                ignore.append({"class": "liquid_stain", "box": [float(v) for v in box]})
+    return objects, ignore
 
 
 def present_from(objects, classes, known):
@@ -561,11 +602,12 @@ def hd10k_frames(root, data, notes):
                 info, thumb = describe(path, data, "stored")
                 rel = info["path"]
                 w, h = info["width"], info["height"]
-                objects = []
+                objects, ignore = [], []
                 if stem in boxes:
                     objects += yolo_boxes(boxes[stem], w, h, rel)
                 if stem in masks:
-                    objects += liquid_boxes(masks[stem], w, h, rel)
+                    found, ignore = liquid_boxes(masks[stem], w, h, rel, notes)
+                    objects += found
                 if kind == "both":
                     # Test scenes are labelled frame by frame: a missing or
                     # empty label means the class is absent.
@@ -576,6 +618,8 @@ def hd10k_frames(root, data, notes):
                     # A train key-frame without labels is unknown, never clean,
                     # and the other class was never annotated.
                     known = set()
+                # Soft mask edges are uncertain, never evidence of absence.
+                known -= {o["class"] for o in ignore}
                 present = present_from(objects, REAL_CLASSES, known)
                 yield pool, m, {
                     "id": f"hd10k:{rel}",
@@ -587,9 +631,10 @@ def hd10k_frames(root, data, notes):
                     **info,
                     "license": registry.SOURCES["hd10k"].license,
                     "objects": objects,
-                    "ignore": [],
+                    "ignore": ignore,
                     "present": present,
                     "clean": clean_from(present),
+                    "scene_tags": [],
                 }, thumb
 
 
@@ -657,9 +702,40 @@ def choose(units, seed, fraction, exclude=()):
 # ---------------------------------------------------------------- TACO
 
 
-def explicit_license(entry):
+EXPLICIT = re.compile(r"\bodbl\b|\bcc\b|creative\s*commons|creativecommons", re.I)
+INDOOR = "indoor, man-made"
+
+
+def taco_license(img, licenses):
+    """TACO stores a per-image license string; COCO stores an id into `licenses`."""
+    value = img.get("license")
+    if isinstance(value, str):
+        value = value.strip()
+        return (value, bool(EXPLICIT.search(value))) if value else ("none", False)
+    entry = licenses.get(value) if type(value) is int else None
+    if not entry:
+        return "none", False
     text = " ".join(str(entry.get(k) or "") for k in ("name", "url"))
-    return bool(re.search(r"\bodbl\b|\bcc\b|creative\s*commons|creativecommons", text, re.I))
+    return str(entry.get("name") or entry.get("url") or "unnamed"), bool(EXPLICIT.search(text))
+
+
+def taco_scenes(doc, notes):
+    """Scene tags per image id. Undefined scene ids become "unknown"."""
+    names = {
+        c.get("id"): str(c.get("name"))
+        for c in doc.get("scene_categories") or []
+        if isinstance(c, dict)
+    }
+    tags = defaultdict(set)
+    for entry in doc.get("scene_annotations") or []:
+        if not isinstance(entry, dict):
+            continue
+        ids = entry.get("background_ids", entry.get("scene_id", entry.get("category_id")))
+        for i in ids if isinstance(ids, list) else [ids]:
+            if i not in names:
+                notes["scene_undefined_ids"] += 1
+            tags[entry.get("image_id")].add(names.get(i, "unknown"))
+    return tags
 
 
 def safe_relative(name, where):
@@ -695,9 +771,15 @@ def category_name(c):
 
 
 def parse_taco(data, options, notes):
-    found = [p for p in data.rglob("annotations.json") if p.is_file()]
+    # Only the top-level data/annotations.json; per-batch subsets are never
+    # extracted (allow_taco) and would be ignored here anyway.
+    found = [
+        p
+        for p in (data / "data" / "annotations.json", *data.glob("*/data/annotations.json"))
+        if p.is_file() and not p.is_symlink()
+    ]
     if len(found) != 1:
-        fail(f"expected exactly one annotations.json, found {len(found)}")
+        fail(f"expected one data/annotations.json at the archive root or under one folder, found {len(found)}")
     ann_path = found[0]
     base = ann_path.parent
     doc = parse(read_bytes(ann_path, MAX_COCO))
@@ -706,6 +788,7 @@ def parse_taco(data, options, notes):
     ):
         fail("annotations.json is not COCO-shaped")
     licenses = {l.get("id"): l for l in doc.get("licenses") or [] if isinstance(l, dict)}
+    scenes_of = taco_scenes(doc, notes)
     categories = {
         c["id"]: category_name(c)
         for c in doc["categories"]
@@ -717,31 +800,36 @@ def parse_taco(data, options, notes):
     rows, thumbs = [], []
     seen = set()
     for img in doc["images"]:
-        entry = licenses.get(img.get("license"))
-        label = (entry.get("name") or entry.get("url") or "unnamed") if entry else "none"
-        if not (options["taco_all"] or (entry and explicit_license(entry))):
-            dropped[label] += 1
-            continue
         if img["id"] in seen:
             fail(f"duplicate TACO image id {img['id']}")
         seen.add(img["id"])
+        label, explicit = taco_license(img, licenses)
+        if not (options["taco_all"] or explicit):
+            dropped[label] += 1
+            continue
+        kept[label] += 1
+        tags = sorted(scenes_of.get(img["id"], ()), key=str.casefold)
+        if options["taco_scene"] == "indoor" and INDOOR not in {t.casefold() for t in tags}:
+            notes["scene_filter_dropped"] += 1
+            continue
         parts = safe_relative(img["file_name"], "annotations.json")
         path = base.joinpath(*parts)
         if not path.is_file() or path.is_symlink():
             notes["missing_images"] += 1
-            dropped[label] += 1
             continue
-        # TACO annotations follow the EXIF-rotated image, as its own loader does.
+        # TACO annotations follow the EXIF-rotated image, as its own loader
+        # does. The recorded width and height decide when they disagree.
         try:
             info, thumb = describe(path, data, "exif")
+            if (info["width"], info["height"]) != (img["width"], img["height"]):
+                info, thumb = describe(path, data, "stored")
+                notes["orientation_stored"] += 1
         except ValueError:
             notes["undecodable_images"] += 1
-            dropped[label] += 1
             continue
         w, h = info["width"], info["height"]
         if (w, h) != (img["width"], img["height"]):
             notes["size_mismatch"] += 1
-            dropped[label] += 1
             continue
         objects = []
         for ann in by_image.get(img["id"], []):
@@ -751,11 +839,11 @@ def parse_taco(data, options, notes):
             if name is None:
                 fail(f"unknown category in {where}")
             objects.append(make_object("litter", box, w, h, derived, name))
+        # TACO has no clean or negative frames: no class is ever known absent.
         present = {
             "litter": True if objects else "unknown",
             "liquid_stain": "unknown",
         }
-        kept[label] += 1
         batch = parts[0] if len(parts) > 1 else os.path.splitext(parts[0])[0]
         rows.append(
             {
@@ -771,16 +859,18 @@ def parse_taco(data, options, notes):
                 "ignore": [],
                 "present": present,
                 "clean": clean_from(present),
+                "scene_tags": tags,
             }
         )
         thumbs.append(thumb)
     notes["licenses"] = {
         "filter": "all images (--taco-all)" if options["taco_all"] else "explicit ODbL or CC only",
+        "scene_filter": options["taco_scene"],
         "kept": dict(sorted(kept.items())),
         "dropped": dict(sorted(dropped.items())),
     }
     if not rows:
-        fail("no TACO image passed the license filter")
+        fail("no TACO image passed the license and scene filters")
     groups = sorted({r["group"] for r in rows}, key=natural)
     test = choose(groups, options["seed"], options["test_fraction"])
     tune = choose(groups, options["seed"] + 1, options["tune_fraction"], exclude=test)
@@ -865,6 +955,10 @@ def check_rows(rows, classes):
             left, top, right, bottom = o["box"]
             if not (0 <= left < right <= r["width"] and 0 <= top < bottom <= r["height"]):
                 fail(f"box outside the image in {r['id']}")
+        if not isinstance(r["scene_tags"], list) or not all(
+            isinstance(t, str) for t in r["scene_tags"]
+        ):
+            fail(f"invalid scene_tags in {r['id']}")
         for o in r["ignore"]:
             if set(o) != {"class", "box"} or o["class"] not in classes:
                 fail(f"invalid ignore box in {r['id']}")
@@ -946,12 +1040,15 @@ def build(
     seed=0,
     tune_fraction=0.2,
     test_fraction=0.2,
+    taco_scene="all",
 ):
     source = registry.get(source_id, allow_unlicensed)
     if source.id not in PARSERS:
         fail(f"no parser for {source.id}")
     if source.sha256 and pin != source.sha256:
         fail(f"--sha256 differs from the registry pin for {source.id}")
+    if taco_scene not in ("all", "indoor"):
+        fail("--taco-scene must be all or indoor")
     if not (0 <= tune_fraction < 1 and 0 <= test_fraction < 1):
         fail("fractions must be in [0, 1)")
     options = {
@@ -959,12 +1056,13 @@ def build(
         "tune_fraction": tune_fraction,
         "test_fraction": test_fraction,
         "taco_all": taco_all,
+        "taco_scene": taco_scene,
         "allow_unlicensed": sorted(set(allow_unlicensed)),
     }
     with output(out) as root:
         data = root / "data"
         data.mkdir(mode=0o700)
-        archive_info = extract(archive, pin, data)
+        archive_info = extract(archive, pin, data, ALLOW[source.id])
         notes = Counter()
         rows, thumbs, assignment = PARSERS[source.id](data, options, notes)
         hits, pairs = screen(thumbs, [r["split"] for r in rows])
@@ -1049,6 +1147,7 @@ def pack(pack_dir, pin, out):
                 "ignore": ignore,
                 "present": present,
                 "clean": clean_from(present),
+                "scene_tags": [],
             }
         )
     check_rows(rows, PACK_CLASSES)
@@ -1141,6 +1240,12 @@ def main(argv=None):
     b.add_argument("--out", required=True)
     b.add_argument("--allow-unlicensed", **allow)
     b.add_argument("--taco-all", action="store_true", help="keep TACO images with no explicit license")
+    b.add_argument(
+        "--taco-scene",
+        choices=("all", "indoor"),
+        default="all",
+        help="keep only TACO images tagged 'Indoor, Man-made'",
+    )
     b.add_argument("--seed", type=int, default=0)
     b.add_argument("--tune-fraction", type=float, default=0.2)
     b.add_argument("--test-fraction", type=float, default=0.2)
@@ -1165,6 +1270,7 @@ def main(argv=None):
                 a.seed,
                 a.tune_fraction,
                 a.test_fraction,
+                a.taco_scene,
             )
         else:
             pack(a.pack, a.sha256, a.out)
