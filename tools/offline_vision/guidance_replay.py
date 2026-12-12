@@ -54,15 +54,22 @@ def candidate(result):
     return None
 
 
-def observe(image, sample, matcher, detector, prior):
+def observe(image, sample, matcher, detector, prior, watch=None):
+    """`watch`, if given, has mark() and lap(stage) for an optional stage profile."""
     result = matcher.match(image)
     box = result["target"]
     if box is not None and (not result["track"] or not bounded(box, sample)):
         matcher.reset()
         result.update(target=None, track=0, pause=False, reason="partial")
+    if watch:
+        watch.mark()
     objects, problem = detector.infer(image)
+    if watch:
+        watch.lap("hazard_model")
     initial = floor_evidence.assess(sample, image, result["target"], objects, problem)
     floor = floor_support.with_small_objects(image, initial)
+    if watch:
+        watch.lap("floor")
     if result["raw"]:
         for row in result["raw"]["regions"]:
             prediction = policy.Prediction(row["loose"], row["mark"]).raw()
@@ -77,13 +84,16 @@ def observe(image, sample, matcher, detector, prior):
         and mode == prior["candidate"]
         and (mode == "none" or result["track"] == prior["track"] + 1 >= 2)
     )
-    return dict(
+    decision = dict(
         **result,
         floor=floor,
         candidate=mode if clear else None,
         raw_mode=mode if pair else None,
         raw_box=result["target"] if pair else None,
     )
+    if watch:
+        watch.lap("decision")
+    return decision
 
 
 def sequence(rows, window, numbers, version, matcher, detector):

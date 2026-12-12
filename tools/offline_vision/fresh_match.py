@@ -80,6 +80,11 @@ class TimedMatcher(tracking.Matcher):
         self.costs["scoring"] = scored - now
         if not self.link:
             self.reset()
-        result = self.associate(image, rows, raw)
-        self.costs["tracking"] = CLOCK() - scored
+        ranked = tracking.rank(rows, self.scale, self.model, self.ref)
+        now = CLOCK()
+        self.costs["ranking"] = now - scored
+        result = self.associate(image, rows, raw, ranked)
+        self.costs["association"] = CLOCK() - now
+        # The fresh-1 "tracking" stage keeps ranking and association together.
+        self.costs["tracking"] = self.costs["ranking"] + self.costs["association"]
         return result
