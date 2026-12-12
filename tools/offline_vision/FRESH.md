@@ -60,3 +60,26 @@ The current arm occupies the historical `trained_both` slot in each window. Read
 ## Reviewed evidence
 
 The Orchestrator inspected 25 native tuning views and ten related scaled derivatives blind to predictions. No obvious swaps were observed. One ambiguous view was correctly ignored. Coarse boxes missed some edge crumbs and included floor. One faint mark nearly disappeared at quarter scale. Padding artifacts limit interpretation of derivatives. No sealed performance or timely return improvement is established by this inspection.
+
+### Sealed synthetic results
+
+The Orchestrator scored 50 native originals from two sheets. Each class appeared in 20 views, including 10 mixed views. The first two score columns count localized TP/FP/FN/TN on originals. A wrong center can count as both FP and FN. Clean alerts count supported clean views with any alert. The last two columns count confirmed returns on related scaled views after simulated loss. NA means unavailable.
+
+| Arm | Loose TP/FP/FN/TN | Mark TP/FP/FN/TN | Clean alerts /10 | Loose returns /20 | Mark returns /20 |
+|---|---:|---:|---:|---:|---:|
+| family2000_common | 10/1/10/30 | 6/11/14/21 | 2 | 5 | 6 |
+| family2000_tune | 5/0/15/30 | 10/17/10/16 | 4 | 2 | 13 |
+| family500_common | 10/1/10/30 | 7/7/13/25 | 1 | 6 | 6 |
+| family500_tune | 2/0/18/30 | 8/10/12/22 | 1 | 2 | 9 |
+| fixed15 | 2/15/18/21 | NA | 3 | 2 | NA |
+| fixed23 | 10/21/10/14 | 10/19/10/14 | 10 | 10 | 8 |
+| grid_off | 5/0/15/30 | 11/20/9/13 | 6 | 0 | 0 |
+| grid_on | 5/0/15/30 | 11/20/9/13 | 6 | 0 | 0 |
+| procedural2000_common | 10/21/10/14 | 10/18/10/15 | 10 | 8 | 9 |
+| procedural2000_tune | 10/21/10/14 | 9/17/11/16 | 9 | 9 | 8 |
+| procedural500_common | 9/21/11/14 | 9/18/11/15 | 10 | 9 | 8 |
+| procedural500_tune | 9/21/11/14 | 8/16/12/16 | 9 | 9 | 8 |
+
+At common cutoffs, the 2,000-augmentation family fit matched #23’s 10 loose hits and reduced clean alerts from 10 to 2, but mark hits fell from 10 to 6. With tuned cutoffs, it localized 5/10 and 0/10 loose targets across the two sheets and 7/10 and 3/10 marks, respectively. It missed all four small scaled loose regions. No tiny regions were available to score.
+
+Every arm held on 50/50 originals and flagged conflicts on all 10 hazard views. Neither grid arm confirmed a simulated return. These synthetic results do not establish improvement on the source recording.
