@@ -1,0 +1,17 @@
+# Separate training venv for train_detector.py. The replay env (requirements.txt)
+# is unchanged and still only needs numpy and opencv-python-headless.
+#   python3.12 -m venv "$work/train" && "$work/train/bin/python" -m pip install \
+#     --only-binary=:all: -r requirements-train.txt
+-r requirements.txt
+# BSD-3-Clause. Current stable arm64 macOS wheels on 2026-12-12.
+torch==2.15.0
+torchvision==0.29.2
+# Apache-2.0. Needed by torch.onnx.export (TorchScript exporter, opset 11).
+onnx==1.23.2
+protobuf==7.37.0
+ml_dtypes==0.7.0
+# YOLOX (Apache-2.0) is not installed from pip. Its tag 0.3.0 pins onnx 1.8.1,
+# onnxruntime 1.8.0 and onnx-simplifier 0.3.5 (no Python 3.12 wheels) and
+# opencv_python, so the minimal model and loss modules are vendored from tag
+# 0.3.0 (commit 419778480ab6ec0590e5d3831b3afb3b46ab2aa3) in yolox_vendor/,
+# with its LICENSE and a NOTICE listing every change.

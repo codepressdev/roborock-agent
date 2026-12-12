@@ -1,0 +1,40 @@
+YOLOX model and loss modules
+Copyright (c) Megvii Inc. and its affiliates. All Rights Reserved.
+Licensed under the Apache License, Version 2.0 (see LICENSE in this directory).
+
+Source: https://github.com/Megvii-BaseDetection/YOLOX
+Tag 0.3.0, commit 419778480ab6ec0590e5d3831b3afb3b46ab2aa3.
+
+Why vendored: the tagged package pins onnx==1.8.1, onnxruntime==1.8.0 and
+onnx-simplifier==0.3.5 (no Python 3.12 wheels) and opencv_python (which
+conflicts with opencv-python-headless), and importing `yolox` changes global
+OpenCV and process limits. Only the files below are copied.
+
+Copied unchanged:
+  yolox/models/network_blocks.py -> network_blocks.py
+  yolox/models/darknet.py        -> darknet.py
+  yolox/models/yolo_pafpn.py     -> yolo_pafpn.py
+
+Copied with changes (each file says "Modified" under the copyright line):
+  yolox/models/losses.py -> losses.py
+    - Cast the overlap mask with .to(dtype) instead of .type(str) so it
+      runs on CPU and MPS.
+  yolox/models/yolo_head.py -> yolo_head.py
+    - Removed the loguru import and the CUDA out-of-memory CPU fallback,
+      including torch.cuda.empty_cache() and .cuda() calls.
+    - Removed the torch.cuda.amp.autocast(enabled=False) wrapper (the
+      tensors are already cast to float32 inside it).
+    - Grids are created on the input's device and dtype with .to(tensor).
+    - forward() and get_losses() take optional `known` ([batch, classes],
+      1 where the class was annotated for that image) and `ignore`
+      ([batch, regions, 4] cx, cy, w, h in input pixels, zero-padded).
+      Classes that are not annotated carry no classification loss on that
+      image, and background anchors centred in an ignore region carry no
+      objectness loss. With both left as None the loss is unchanged.
+  yolox/models/yolox.py -> yolox.py
+    - forward() passes `known` and `ignore` to the head.
+  yolox/utils/boxes.py (bboxes_iou only) and yolox/utils/compat.py
+  (meshgrid only) -> boxes.py
+    - Same .to(dtype) cast; meshgrid always uses indexing="ij".
+
+New: __init__.py (comments only; it imports nothing).

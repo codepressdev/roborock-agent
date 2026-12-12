@@ -9,37 +9,52 @@ SHA = "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063"
 NAMES = {0: "person", 24: "backpack", 26: "handbag", 28: "suitcase", 56: "chair"}
 
 
-def letterbox(img):
+def letterbox(img, size=640, swap=True):
+    """Top-left letterbox with 114 padding. The defaults are the YOLOX-S path."""
     h, w = img.shape[:2]
-    scale = 640 / max(h, w)
+    scale = size / max(h, w)
     x, y = int(w * scale), int(h * scale)
-    padded = np.full((640, 640, 3), 114, np.uint8)
+    padded = np.full((size, size, 3), 114, np.uint8)
     padded[:y, :x] = cv.resize(img, (x, y))
-    return cv.dnn.blobFromImage(padded, swapRB=True), (x / w, y / h)
+    return cv.dnn.blobFromImage(padded, swapRB=swap), (x / w, y / h)
 
 
-def anchors():
+def anchors(size=640):
     grid = []
     for stride in (8, 16, 32):
-        size = 640 // stride
-        grid.extend((x, y, stride) for y in range(size) for x in range(size))
+        cells = size // stride
+        grid.extend((x, y, stride) for y in range(cells) for x in range(cells))
     return np.array(grid, np.float32)
 
 
 GRID = anchors()
 
 
-def boxes(pred, scales, shape):
-    if pred.shape != (1, len(GRID), 85) or not np.isfinite(pred).all():
+def boxes(
+    pred,
+    scales,
+    shape,
+    grid=GRID,
+    num_classes=80,
+    threshold=0.30,
+    nms_score=0.2999,
+    names=NAMES,
+    agnostic=False,
+):
+    """Decode raw YOLOX rows (decode outside the graph) for any input size.
+
+    The defaults reproduce the pinned YOLOX-S path exactly.
+    """
+    if pred.shape != (1, len(grid), 5 + num_classes) or not np.isfinite(pred).all():
         raise ValueError("model output")
     rows = pred[0]
     classes = rows[:, 5:].argmax(1)
     scores = rows[:, 4] * rows[:, 5:].max(1)
-    ids = np.flatnonzero(scores >= 0.30)
+    ids = np.flatnonzero(scores >= threshold)
     if not ids.size:
         return []
-    stride = GRID[ids, 2:]
-    xy = (rows[ids, :2] + GRID[ids, :2]) * stride / scales
+    stride = grid[ids, 2:]
+    xy = (rows[ids, :2] + grid[ids, :2]) * stride / scales
     wh = np.exp(rows[ids, 2:4].astype(float)) * stride / scales
     if not np.isfinite(wh).all():
         raise ValueError("invalid box")
@@ -53,20 +68,25 @@ def boxes(pred, scales, shape):
     valid = np.flatnonzero(np.all(rects[:, 2:] > 0, axis=1))
     if not valid.size:
         return []
-    keep = cv.dnn.NMSBoxesBatched(
-        rects[valid].tolist(),
-        scores[ids[valid]].tolist(),
-        classes[ids[valid]].tolist(),
-        0.2999,
-        0.5,
-    )
+    if agnostic:
+        keep = cv.dnn.NMSBoxes(
+            rects[valid].tolist(), scores[ids[valid]].tolist(), nms_score, 0.5
+        )
+    else:
+        keep = cv.dnn.NMSBoxesBatched(
+            rects[valid].tolist(),
+            scores[ids[valid]].tolist(),
+            classes[ids[valid]].tolist(),
+            nms_score,
+            0.5,
+        )
     out = []
     for i in valid[np.asarray(keep, dtype=int).ravel()]:
         j = ids[i]
         cls = int(classes[j])
         out.append(
             {
-                "kind": NAMES.get(cls, f"coco_{cls}"),
+                "kind": names.get(cls, f"coco_{cls}"),
                 "score": float(scores[j]),
                 "box": bounds[i].tolist(),
             }
