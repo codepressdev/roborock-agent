@@ -194,7 +194,8 @@ class KnownAnswers(unittest.TestCase):
         c = self.card
         self.assertEqual(c["frames"], 15)
         self.assertEqual(c["groups"], 4)
-        self.assertEqual(c["sequences_scored"], 3)
+        self.assertEqual(c["sequences"], 3)
+        self.assertEqual(c["ignored_calls"], 0)
         self.assertEqual(
             c["confusion"],
             {
@@ -235,7 +236,15 @@ class KnownAnswers(unittest.TestCase):
         litter = self.card["classes"]["litter"]
         self.assertEqual(
             litter["returns"],
-            dict(events=1, unscored=0, reacquired=1, recall=1.0, recall_95=[1.0, 1.0]),
+            dict(
+                sequences=3,
+                sequences_skipped=0,
+                events=1,
+                unscored=0,
+                reacquired=1,
+                recall=1.0,
+                recall_95=[1.0, 1.0],
+            ),
         )
         self.assertEqual(
             litter["tracks"],
@@ -293,6 +302,72 @@ class KnownAnswers(unittest.TestCase):
         )
         card = score(d, arms={"zero": zero})[0]["zero"]
         self.assertEqual(card["liquid"]["unsafe"], 1)
+
+    def test_ignore_boxes_are_dont_care(self):
+        d = Data()
+        soft = [200, 200, 240, 240]
+        d.add(
+            [obj("liquid_stain", L)],
+            [
+                ("liquid_stain", 0.9, [205, 205, 235, 235]),
+                ("litter", 0.9, [210, 210, 230, 230]),
+                ("liquid_stain", 0.8, [55, 55, 85, 85]),
+            ],
+            group="g",
+        )
+        d.rows[0]["ignore"] = [{"class": "liquid_stain", "box": soft}]
+        card = score(d)[0]["stub"]
+        self.assertEqual(card["ignored_calls"], 2)
+        liquid = card["classes"]["liquid_stain"]
+        self.assertEqual((liquid["tp"], liquid["fp"], liquid["fn"]), (1, 0, 0))
+        litter = card["classes"]["litter"]
+        # The dropped litter call leaves a known litter negative.
+        self.assertEqual((litter["fp"], litter["tn"]), (0, 1))
+        self.assertEqual(card["liquid"]["unsafe"], 0)
+        d.rows[0]["ignore"] = [{"class": "crumb", "box": soft}]
+        with self.assertRaises(ValueError):
+            score(d)
+
+    def test_soft_only_liquid_keeps_litter_returns(self):
+        d = known_answers()
+        # A clean frame in the return gap whose only liquid is a soft edge.
+        row = d.rows[3]
+        row.update(
+            present={"litter": False, "liquid_stain": "unknown"},
+            clean="unknown",
+            ignore=[{"class": "liquid_stain", "box": [500, 300, 540, 340]}],
+        )
+        card = score(d)[0]["stub"]
+        litter = card["classes"]["litter"]
+        self.assertEqual(litter["returns"]["sequences"], 3)
+        self.assertEqual(litter["returns"]["reacquired"], 1)
+        self.assertEqual(litter["tracks"]["count"], 4)
+        liquid = card["classes"]["liquid_stain"]["returns"]
+        self.assertEqual((liquid["sequences"], liquid["sequences_skipped"]), (2, 1))
+        self.assertEqual(card["clean"]["frames"], 2)
+        self.assertEqual(card["confusion"]["unknown"], {"litter": 1, "clean": 1})
+        # Litter is still a known negative there; liquid is not.
+        self.assertEqual(card["classes"]["litter"]["tn"], 4)
+        self.assertEqual(card["classes"]["liquid_stain"]["unknown"], 2)
+
+    def test_taco_rows_are_never_negatives(self):
+        d = Data()
+        present = {"litter": True, "liquid_stain": "unknown"}
+        d.add(
+            [obj("litter", A)],
+            [ON_A, ("litter", 0.5, [400, 300, 420, 320])],
+            group="taco:b",
+            present=present,
+            source="taco",
+        )
+        d.rows[0]["scene_tags"] = ["Indoor, Man-made"]
+        d.add([], [ON_A], group="taco:b", present=UNKNOWN, source="taco")
+        card = score(d)[0]["stub"]
+        litter = card["classes"]["litter"]
+        self.assertEqual((litter["tp"], litter["fp"], litter["tn"]), (1, 1, 0))
+        self.assertEqual(card["clean"]["frames"], 0)
+        liquid = card["classes"]["liquid_stain"]
+        self.assertEqual((liquid["fp"], liquid["tn"], liquid["unknown"]), (0, 0, 2))
 
     def test_unmapped_class_is_refused(self):
         d = Data()

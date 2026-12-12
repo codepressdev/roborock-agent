@@ -85,6 +85,14 @@ CAVEATS = {
         ),
         "Hits are centre-in-box because the real manifest carries no mask pixels.",
         (
+            "Calls centred in an ignore box around a soft liquid mask edge are"
+            " don't-care for every class: neither a hit nor a false alert."
+        ),
+        (
+            "Returns and track leads use only sequences where that class is"
+            " labelled on every frame. Other classes keep the sequence."
+        ),
+        (
             "The return proxy links objects by class and box IoU of at least 0.1"
             " because the real data has no track ids."
         ),
@@ -206,7 +214,9 @@ class Frame:
 
     def ignored(self, row):
         xy = center(row[2])
-        return any(r.cls == row[0] and r.contains(xy) for r in self.ignore)
+        return any(
+            (r.cls is None or r.cls == row[0]) and r.contains(xy) for r in self.ignore
+        )
 
     def truth(self):
         present = sorted({o.cls for o in self.objects})
@@ -237,7 +247,13 @@ def real_frame(row):
     clean = row["clean"]
     expected = False if objects else "unknown" if unknown else True
     require(clean == expected and type(clean) is type(expected))
-    require(not row.get("ignore"))
+    # Soft mask edges are don't-care for every call: neither a hit nor an alert.
+    ignore = []
+    for entry in row.get("ignore") or ():
+        box = tuple(float(v) for v in entry["box"])
+        require(entry["class"] in classes and len(box) == 4)
+        require(box[0] < box[2] and box[1] < box[3])
+        ignore.append(Region(None, box))
     sequence = row.get("sequence")
     if sequence is not None:
         require(isinstance(row["frame"], int) and isinstance(row["time_s"], float))
@@ -248,6 +264,7 @@ def real_frame(row):
         (int(row["height"]), int(row["width"])),
         objects,
         unknown,
+        ignore,
         sequence=sequence,
         order=row.get("frame"),
         time=row.get("time_s"),
@@ -363,6 +380,7 @@ def judge(frame, out, dataset):
     for cls in {r[0] for r in out.rows}:
         c["calls/" + cls] += 1
     live = [r for r in out.rows if not frame.ignored(r)]
+    c["ignored_calls"] += len(out.rows) - len(live)
     alerts = [r for r in live if r[0] != HOLD]
     if truth == "clean":
         c["clean"] += 1
@@ -437,10 +455,14 @@ def top(frame, out, want):
 
 
 def sequence_counts(frames, outputs, dataset):
-    """Return proxy and first-detection lead on one fully labelled sequence."""
+    """Return proxy and first-detection lead per class fully labelled throughout."""
     c, leads = Counter(), defaultdict(list)
     for k in TRUTH[dataset]:
         want = HOLD if k == LIQUID else k
+        if any(k in f.unknown for f in frames):
+            c[k + "_sequences_skipped"] += 1
+            continue
+        c[k + "_sequences"] += 1
 
         def hit(i, obj, want=want):
             return any(
@@ -531,6 +553,7 @@ def card(groups, leads, times, dataset, sequences):
             holds=c["clean_holds"],
         ),
         calls={k[6:]: v for k, v in sorted(c.items()) if k.startswith("calls/")},
+        ignored_calls=c["ignored_calls"],
         classes={},
     )
     for key, value in sorted(c.items()):
@@ -563,6 +586,8 @@ def card(groups, leads, times, dataset, sequences):
         if sequences:
             returns = c[k + "_returns"]
             stats["returns"] = dict(
+                sequences=c[k + "_sequences"],
+                sequences_skipped=c[k + "_sequences_skipped"],
                 events=returns,
                 unscored=c[k + "_returns_unscored"],
                 reacquired=c[k + "_reacquired"],
@@ -635,9 +660,6 @@ def score(frames, arms, dataset, detail, prior_card=None):
         frames_by_arm = defaultdict(list)
         for frame, name, out in items:
             frames_by_arm[name].append((frame, out))
-        first = next(iter(frames_by_arm.values()))
-        if any(f.unknown for f, _ in first):
-            continue
         complete += 1
         for name, pairs in frames_by_arm.items():
             pairs.sort(key=lambda p: p[0].order)
@@ -663,7 +685,7 @@ def score(frames, arms, dataset, detail, prior_card=None):
                     stats.pop("returns")
                     stats.pop("tracks")
                 sub.pop("timing")
-        cards[name]["sequences_scored"] = complete
+        cards[name]["sequences"] = complete
     return cards
 
 
