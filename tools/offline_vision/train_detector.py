@@ -6,7 +6,9 @@ thresholds on the tune split only, then exports ONNX (decode outside the graph)
 for OpenCV DNN and verifies the export in a fresh process. A detection is a
 candidate only. Nothing here moves a robot or authorizes anything.
 
-    train_detector.py --arm real --manifest M --manifest-sha256 PIN \\
+    train_detector.py --arm real --allow-unlicensed hd10k \\
+        --manifest HD10K_DIR --manifest-sha256 PIN \\
+        --manifest TACO_DIR --manifest-sha256 PIN \\
         --weights yolox_nano.pth --weights-sha256 PIN --out RUN
     train_detector.py --verify RUN --sha256 ONNX_PIN
 
@@ -74,7 +76,7 @@ def plan(arm, allow, manifest, pack):
     if "pack" in sources and not pack:
         raise ValueError(f"{arm} needs --pack-manifest and --pack-sha256")
     if set(sources) - {"pack"} and not manifest:
-        raise ValueError(f"{arm} needs --manifest and --manifest-sha256")
+        raise ValueError(f"{arm} needs --manifest DIR --manifest-sha256 PIN")
     unavailable = []
     if "hd10k" in sources and "hd10k" not in allow:
         sources.remove("hd10k")
@@ -519,6 +521,7 @@ def fit(torch, size, train, tune, classes, coco, args, device, peaks):
         model.train()
         order = rng.permutation(len(train))
         losses = []
+        began = time.perf_counter()
         for b in range(per_epoch):
             chosen = [train[i] for i in order[b * args.batch : (b + 1) * args.batch]]
             if not chosen:
@@ -536,9 +539,8 @@ def fit(torch, size, train, tune, classes, coco, args, device, peaks):
             opt.step()
             ema.update(model)
             losses.append(float(loss.detach().cpu()))
-            if os.environ.get("TRAIN_DETECTOR_DEBUG"):
-                print(step, losses[-1], {k: float(v) for k, v in out.items()}, file=sys.stderr)
             step += 1
+        trained = time.perf_counter()
         dets, invalid = predict_tune(ema.model, tune, size, classes, torch, device)
         limits, f1s = thresholds(dets, tune.rows, classes)
         score = None if invalid else metric(f1s)
@@ -549,11 +551,14 @@ def fit(torch, size, train, tune, classes, coco, args, device, peaks):
                 "tune_f1": f1s,
                 "tune_mean_f1": score,
                 "tune_invalid_rows": invalid,
+                "train_seconds": trained - began,
+                "tune_seconds": time.perf_counter() - trained,
             }
         )
         print(
             f"size {size} epoch {epoch}: loss {history[-1]['loss']}, "
-            f"tune mean F1 {score}",
+            f"tune mean F1 {score}, {trained - began:.1f}s train, "
+            f"{time.perf_counter() - trained:.1f}s tune",
             file=sys.stderr,
             flush=True,
         )
@@ -637,14 +642,16 @@ def digests():
 
 def train(args):
     started = time.perf_counter()
-    manifest = bool(args.manifest and args.manifest_sha256)
+    if len(args.manifest) != len(args.manifest_sha256):
+        raise ValueError("give one --manifest-sha256 per --manifest, in order")
+    manifest = bool(args.manifest)
     pack = bool(args.pack_manifest and args.pack_sha256)
     info = plan(args.arm, args.allow_unlicensed, manifest, pack)
     sizes = sorted(set(args.sizes))
     if any(s % 32 or not 64 <= s <= 1024 for s in sizes):
         raise ValueError("input sizes must be multiples of 32 in 64..1024")
     pins = {
-        "manifest_sha256": args.manifest_sha256 if manifest else None,
+        "manifest_sha256": list(args.manifest_sha256),
         "pack_sha256": args.pack_sha256 if pack else None,
         "weights_sha256": args.weights_sha256,
     }
@@ -665,12 +672,11 @@ def train(args):
         import realdata
 
         rows = []
-        if manifest:
-            rows += [
-                r
-                for r in realdata.load(args.manifest, args.manifest_sha256)
-                if r["source"] != "pack"
-            ]
+        for folder, pin in zip(args.manifest, args.manifest_sha256):
+            loaded = list(realdata.load(folder, pin))
+            if any(r["source"] == "pack" for r in loaded):
+                raise ValueError("pass the pack manifest with --pack-manifest")
+            rows += loaded
         if pack:
             rows += [
                 r
@@ -678,6 +684,14 @@ def train(args):
                 if r["source"] == "pack"
             ]
         not_allowed = sum(r["source"] == "hd10k" for r in rows) if info["unavailable"] else 0
+        absent = [s for s in info["sources"] if not any(r["source"] == s for r in rows)]
+        info["sources"] = [s for s in info["sources"] if s not in absent]
+        if not info["sources"]:
+            raise ValueError("no manifest rows for this arm's sources")
+        info["classes"] = [
+            c for c in CLASS_ORDER if any(c in SOURCE_CLASSES[s] for s in info["sources"])
+        ]
+        base.update(sources=info["sources"], classes=info["classes"], absent=absent)
         split_rows, dropped, test_objects = select(rows, set(info["sources"]), info["classes"])
         dropped["hd10k_not_allowed"] = not_allowed
         dropped["other_source"] -= not_allowed
@@ -806,8 +820,11 @@ def parser():
     p.add_argument("--verify", metavar="RUN", help="reload RUN's ONNX and reproduce its fixtures")
     p.add_argument("--sha256", help="ONNX pin for --verify")
     p.add_argument("--arm", choices=sorted(ARMS))
-    p.add_argument("--manifest", help="realdata manifest directory (public data)")
-    p.add_argument("--manifest-sha256")
+    p.add_argument(
+        "--manifest", action="append", default=[],
+        help="realdata manifest directory (hd10k or taco); repeat per source",
+    )
+    p.add_argument("--manifest-sha256", action="append", default=[], help="pin per --manifest")
     p.add_argument("--pack-manifest", help="realdata pack manifest directory")
     p.add_argument("--pack-sha256")
     p.add_argument("--allow-unlicensed", action="append", default=[], choices=("hd10k",))

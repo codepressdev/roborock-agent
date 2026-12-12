@@ -187,8 +187,8 @@ def main(argv=None):
     p.add_argument("--model", required=True, choices=sorted(MODELS))
     p.add_argument("--weights", required=True, help="local official ONNX")
     p.add_argument("--sha256", help="retained pin (required for yolox_nano)")
-    p.add_argument("--manifest", required=True, help="realdata manifest directory")
-    p.add_argument("--manifest-sha256", required=True)
+    p.add_argument("--manifest", required=True, action="append", help="realdata manifest directory; repeat per source")
+    p.add_argument("--manifest-sha256", required=True, action="append", help="pin per --manifest")
     p.add_argument("--split", default="test", choices=("train", "tune", "test"))
     p.add_argument("--source", action="append", choices=("hd10k", "taco", "pack"))
     p.add_argument(
@@ -203,9 +203,12 @@ def main(argv=None):
     sources = set(args.source or ("hd10k", "taco"))
     if "hd10k" not in args.allow_unlicensed:
         sources.discard("hd10k")
+    if len(args.manifest) != len(args.manifest_sha256):
+        p.error("give one --manifest-sha256 per --manifest, in order")
     rows = [
         r
-        for r in realdata.load(args.manifest, args.manifest_sha256)
+        for folder, pin in zip(args.manifest, args.manifest_sha256)
+        for r in realdata.load(folder, pin)
         if r["split"] == args.split and r["source"] in sources
     ]
     weight = MODELS[args.model][0]
@@ -224,7 +227,7 @@ def main(argv=None):
                 "weight": weight,
                 "weights_sha256": args.sha256
                 or detector_weights.REGISTRY[weight].sha256,
-                "manifest_sha256": args.manifest_sha256,
+                "manifest_sha256": list(args.manifest_sha256),
                 "split": args.split,
                 "sources": sorted(sources),
                 "unavailable": [] if "hd10k" in sources else ["hd10k"],

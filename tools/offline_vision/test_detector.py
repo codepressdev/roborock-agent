@@ -22,6 +22,8 @@ from unittest import mock
 import detector_weights
 import hazards
 import onnx_detector
+import family_pack
+import realdata
 import train_detector
 from localio import cv, np, run_dir
 
@@ -441,67 +443,73 @@ def floor(rng, h=96, w=128):
     return np.clip(base + rng.normal(0, 4, (h, w, 3)), 0, 255).astype(np.uint8)
 
 
-def make_row(root, rid, source, split, rng, objects=(), present=None, ignore=()):
+def make_row(rid, source, split, rng, objects=(), present=None, ignore=()):
+    """A real-1 schema row (without sha256/bytes until written) and its pixels."""
     img = floor(rng)
     objs = []
     for cls, (l, t, r, b) in objects:
-        color = (20, 20, 20) if cls in ("litter", "loose") else (40, 70, 110)
-        img[t:b, l:r] = color
+        img[t:b, l:r] = (20, 20, 20) if cls in ("litter", "loose") else (40, 70, 110)
         objs.append({"class": cls, "box": [float(l), float(t), float(r), float(b)],
                      "area": {}, "bin": {}, "mask_derived": False, "source_class": cls})
-    path = root / f"{rid}.png"
-    cv.imwrite(str(path), img)
-    classes = train_detector.SOURCE_CLASSES[source]
-    present = present or {c: any(o["class"] == c for o in objs) for c in classes}
-    return {
+    classes = realdata.PACK_CLASSES if source == "pack" else realdata.REAL_CLASSES
+    if present is None:
+        present = {c: any(o["class"] == c for o in objs) for c in classes}
+        if source == "taco":  # TACO never supplies a negative
+            present = {c: True if present[c] else "unknown" for c in classes}
+    row = {
         "id": rid, "source": source, "split": split, "group": f"{source}:{split}:{rid}",
         "sequence": None, "frame": None, "time_s": None, "path": f"{rid}.png",
-        "sha256": "", "bytes": 0, "width": 128, "height": 96, "orientation": "stored",
-        "license": "synthetic", "file": str(path), "objects": objs, "present": present,
-        "clean": all(v is False for v in present.values()), "ignore": list(ignore),
+        "sha256": "0" * 64, "bytes": 1, "width": img.shape[1], "height": img.shape[0],
+        "orientation": "stored", "license": "synthetic", "objects": objs,
+        "ignore": list(ignore), "present": present,
+        "clean": realdata.clean_from(present), "scene_tags": [],
     }
+    return row, img
 
 
-def dataset(root, source, n_train=8, n_tune=4, n_test=2, seed=0, classes=("litter",)):
+def dataset(source, n_train=8, n_tune=4, n_test=2, seed=0, classes=("litter",)):
     rng = np.random.default_rng(seed)
-    rows = []
+    out = []
     for split, n in (("train", n_train), ("tune", n_tune), ("test", n_test)):
         for i in range(n):
             objs = []
             if i % 2 == 0:
                 x, y = int(rng.integers(10, 80)), int(rng.integers(10, 60))
                 objs.append((classes[(i // 2) % len(classes)], (x, y, x + 24, y + 20)))
-            rows.append(make_row(root, f"{source}-{split}-{i}-{seed}", source, split, rng, objs))
-    return rows
+            out.append(make_row(f"{source}-{split}-{i}-{seed}", source, split, rng, objs))
+    return out
 
 
-class Stub:
-    """A stand-in for realdata.load / realdata.image (contract from #34)."""
+def write_manifest(folder, source, items):
+    """A COMPLETE real-1 manifest that realdata.load verifies."""
+    with run_dir(folder) as root:
+        (root / "data").mkdir()
+        rows = []
+        for row, img in items:
+            data = cv.imencode(".png", img)[1].tobytes()
+            (root / "data" / row["path"]).write_bytes(data)
+            rows.append(dict(row, sha256=detector_weights.sha256(data), bytes=len(data)))
+        classes = realdata.PACK_CLASSES if source == "pack" else realdata.REAL_CLASSES
+        doc = {"version": realdata.VERSION, "source": source, "classes": list(classes),
+               "root": "data", "rows": rows}
+        key = family_pack.save(root / "manifest.json", json.dumps(doc).encode())
+    return root, key
 
-    def __init__(self, manifests):
-        self.manifests = manifests  # dir -> (pin, rows)
-        self.loaded = []
 
-    def load(self, manifest_dir, pin):
-        want, rows = self.manifests[str(manifest_dir)]
-        if pin != want:
-            raise ValueError("manifest pin")
-        return [dict(r) for r in rows]
+@contextlib.contextmanager
+def watched_images():
+    """Record every realdata.image call; a test row must never be loaded."""
+    seen = []
+    original = realdata.image
 
-    def image(self, row):
-        self.loaded.append(row["id"])
+    def image(row):
+        seen.append(row["id"])
         if row["split"] == "test":
             raise AssertionError("test image loaded")
-        img = cv.imread(row["file"], cv.IMREAD_COLOR)
-        if img is None:
-            raise ValueError("image")
-        return img
+        return original(row)
 
-    def module(self):
-        m = types.ModuleType("realdata")
-        m.load = self.load
-        m.image = self.image
-        return m
+    with mock.patch.object(realdata, "image", image):
+        yield seen
 
 
 @needs_torch
@@ -518,8 +526,10 @@ class Training(unittest.TestCase):
         cls.ckpt_path = cls.root / "coco.pth"
         cls.ckpt_path.write_bytes(cls.ckpt)
         cls.ckpt_pin = detector_weights.sha256(cls.ckpt)
-        cls.data = cls.root / "data"
-        cls.data.mkdir()
+        cls.taco, cls.taco_pin = write_manifest(cls.root / "taco", "taco", dataset("taco", seed=1))
+        cls.hd10k, cls.hd10k_pin = write_manifest(
+            cls.root / "hd10k", "hd10k", dataset("hd10k", seed=2, classes=("litter", "liquid_stain"))
+        )
 
     @classmethod
     def tearDownClass(cls):
@@ -536,17 +546,18 @@ class Training(unittest.TestCase):
                 argv += [flag, str(item)]
         return argv
 
-    def run_main(self, stub, argv):
-        with registered("yolox_nano.pth", self.ckpt), module("realdata", stub.module()):
-            return train_detector.main(argv)
+    def run_main(self, argv):
+        with registered("yolox_nano.pth", self.ckpt), watched_images() as seen, \
+                contextlib.redirect_stdout(io.StringIO()):
+            code = train_detector.main(argv)
+        return code, seen
 
     def test_end_to_end_cpu_train_export_verify(self):
-        rows = dataset(self.data, "taco", seed=1) + dataset(
-            self.data, "hd10k", seed=2, classes=("litter", "liquid_stain"))
-        stub = Stub({"m": ("p" * 64, rows)})
-        argv = self.args("e2e", arm="real", manifest="m", manifest_sha256="p" * 64,
-                         allow_unlicensed="hd10k")
-        self.assertEqual(self.run_main(stub, argv), 0)
+        argv = self.args("e2e", arm="real", allow_unlicensed="hd10k",
+                         manifest=[self.hd10k, self.taco],
+                         manifest_sha256=[self.hd10k_pin, self.taco_pin])
+        code, seen = self.run_main(argv)
+        self.assertEqual(code, 0)
         run = self.root / "e2e"
         self.assertTrue((run / "COMPLETE").exists())
         self.assertFalse((run / "INCOMPLETE").exists())
@@ -557,10 +568,13 @@ class Training(unittest.TestCase):
                       "onnx_sha256", "fixtures", "classes", "input_size"):
             self.assertIn(field, info)
         self.assertEqual(info["status"], "trained")
+        self.assertEqual(info["sources"], ["hd10k", "taco"])
         self.assertEqual(info["classes"], ["litter", "liquid_stain"])
         self.assertEqual(info["device"], "cpu")
-        self.assertEqual(info["pins"]["manifest_sha256"], "p" * 64)
-        self.assertEqual(info["counts"]["train"]["images"], 16)
+        self.assertEqual(info["pins"]["manifest_sha256"], [self.hd10k_pin, self.taco_pin])
+        # TACO rows without objects are all "unknown": never negatives, so dropped.
+        self.assertEqual(info["counts"]["train"]["images"], 12)
+        self.assertEqual(info["dropped"]["all_unknown"], 6)
         self.assertEqual(info["counts"]["test"]["images"], 4)
         self.assertEqual(info["fixtures"]["count"], 13)
         self.assertIn("torch", info["versions"])
@@ -575,8 +589,8 @@ class Training(unittest.TestCase):
         self.assertTrue((run / "best.pth").exists())
         verified = json.loads((run / "verify.json").read_text())
         self.assertNotEqual(verified["pid"], os.getpid())
-        self.assertTrue(all(r.startswith("taco") or r.startswith("hd10k") for r in stub.loaded))
-        # The private checkpoint reloads through the safe loader.
+        self.assertTrue(seen)
+        # The private checkpoint passes the safe loader's global screen.
         detector_weights.inspect_checkpoint((run / "best.pth").read_bytes())
 
         # Fresh-process verification, then refusals.
@@ -599,46 +613,50 @@ class Training(unittest.TestCase):
             onnx_detector.load(run, "0" * 64)
 
     def test_thresholds_ignore_test_rows(self):
-        base = dataset(self.data, "taco", n_test=0, seed=4)
+        base = dataset("taco", n_test=0, seed=4)
         rng = np.random.default_rng(9)
-        quiet = [make_row(self.data, f"q{i}", "taco", "test", rng) for i in range(3)]
-        loud = [make_row(self.data, f"l{i}", "taco", "test", rng,
+        quiet = [make_row(f"q{i}", "taco", "test", rng) for i in range(3)]
+        loud = [make_row(f"l{i}", "taco", "test", rng,
                          [("litter", (5 + 9 * i, 5, 60, 50)), ("litter", (70, 40, 120, 90))])
                 for i in range(3)]
         results = []
         for name, test in (("quiet", quiet), ("loud", loud)):
-            stub = Stub({"m": ("p" * 64, base + test)})
-            argv = self.args(name, arm="real_taco", manifest="m", manifest_sha256="p" * 64)
-            self.assertEqual(self.run_main(stub, argv), 0)
-            self.assertFalse(any(i.startswith(("q", "l")) for i in stub.loaded))
+            folder, pin = write_manifest(self.root / f"m-{name}", "taco", base + test)
+            argv = self.args(name, arm="real_taco", manifest=folder, manifest_sha256=pin)
+            code, seen = self.run_main(argv)
+            self.assertEqual(code, 0)
+            self.assertFalse(any(i.startswith(("q", "l")) for i in seen))
             info = json.loads((self.root / name / "run.json").read_text())
+            self.assertEqual(info["counts"]["test"]["images"], 3)
             results.append((info["thresholds"], info["selection"]["per_size"][0]["history"]))
         self.assertEqual(results[0], results[1])
         # The selector itself refuses anything but tune rows.
-        tune = [r for r in base if r["split"] == "tune"]
+        tune = [r for r, _ in base if r["split"] == "tune"]
         dets = [[("litter", 0.9, [10, 10, 40, 40])] for _ in tune]
         train_detector.thresholds(dets, tune, ["litter"])
         with self.assertRaisesRegex(ValueError, "tune rows only"):
-            train_detector.thresholds(dets + [[]], tune + [loud[0]], ["litter"])
+            train_detector.thresholds(dets + [[]], tune + [loud[0][0]], ["litter"])
 
     def test_real_fict_requires_pack_pin(self):
-        stub = Stub({"m": ("p" * 64, dataset(self.data, "taco", seed=5))})
-        for extra in ({}, {"pack_manifest": "pk"}, {"pack_sha256": "k" * 64}):
-            argv = self.args("nopack", arm="real_fict", manifest="m",
-                             manifest_sha256="p" * 64, **extra)
+        common = dict(manifest=self.taco, manifest_sha256=self.taco_pin)
+        for extra in ({}, {"pack_manifest": self.taco}, {"pack_sha256": "k" * 64}):
+            argv = self.args("nopack", arm="real_fict", **common, **extra)
             with contextlib.redirect_stderr(io.StringIO()):
-                self.assertEqual(self.run_main(stub, argv), 2)
+                self.assertEqual(self.run_main(argv)[0], 2)
             self.assertFalse((self.root / "nopack").exists())
-        argv = self.args("nofict", arm="fict")
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(self.run_main(stub, argv), 2)
+            self.assertEqual(self.run_main(self.args("nofict", arm="fict"))[0], 2)
+            # A pack manifest passed as a public manifest is refused.
+            pack, pack_pin = write_manifest(self.root / "pack", "pack", [
+                make_row("p0", "pack", "train", np.random.default_rng(0), [("loose", (5, 5, 20, 20))])])
+            argv = self.args("mixed", arm="real_taco", manifest=pack, manifest_sha256=pack_pin)
+            self.assertEqual(self.run_main(argv)[0], 2)
 
     def test_hd10k_arms_unavailable_without_permission(self):
-        rows = dataset(self.data, "taco", seed=6) + dataset(self.data, "hd10k", seed=7)
-        stub = Stub({"m": ("p" * 64, rows)})
-        argv = self.args("hd", arm="real_hd10k", manifest="m", manifest_sha256="p" * 64)
-        with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(self.run_main(stub, argv), 0)
+        argv = self.args("hd", arm="real_hd10k", manifest=self.hd10k,
+                         manifest_sha256=self.hd10k_pin)
+        code, seen = self.run_main(argv)
+        self.assertEqual(code, 0)
         info = json.loads((self.root / "hd" / "run.json").read_text())
         self.assertEqual(info["status"], "unavailable")
         self.assertEqual(info["unavailable"], ["hd10k"])
@@ -646,16 +664,25 @@ class Training(unittest.TestCase):
         self.assertFalse((self.root / "hd" / "model.onnx").exists())
         with self.assertRaises(ValueError):
             onnx_detector.load(self.root / "hd", "0" * 64)
-        self.assertEqual(stub.loaded, [])
+        self.assertEqual(seen, [])
         # `real` without permission trains on TACO only and records it.
-        plan = train_detector.plan("real", [], True, False)
-        self.assertEqual(plan["sources"], ["taco"])
-        self.assertEqual(plan["classes"], ["litter"])
-        self.assertEqual(plan["unavailable"], ["hd10k"])
+        argv = self.args("taco-only", arm="real", manifest=[self.hd10k, self.taco],
+                         manifest_sha256=[self.hd10k_pin, self.taco_pin])
+        code, seen = self.run_main(argv)
+        self.assertEqual(code, 0)
+        info = json.loads((self.root / "taco-only" / "run.json").read_text())
+        self.assertEqual((info["sources"], info["classes"], info["unavailable"]),
+                         (["taco"], ["litter"], ["hd10k"]))
+        self.assertEqual(info["dropped"]["hd10k_not_allowed"], 14)
+        self.assertFalse(any(i.startswith("hd10k") for i in seen))
         self.assertEqual(train_detector.plan("real_fict", ["hd10k"], True, True)["classes"],
                          ["litter", "liquid_stain", "loose", "mark"])
         self.assertEqual(train_detector.plan("fict", [], False, True)["classes"],
                          ["loose", "mark"])
+
+
+def row_only(*args, **kw):
+    return make_row(*args, **kw)[0]
 
 
 class Selection(unittest.TestCase):
@@ -671,14 +698,14 @@ class Selection(unittest.TestCase):
 
     def test_unknown_rows_are_never_negatives(self):
         classes = ["litter", "liquid_stain"]
-        keyframe = make_row(self.root, "k", "hd10k", "train", self.rng,
+        keyframe = row_only("k", "hd10k", "train", self.rng,
                             present={"litter": "unknown", "liquid_stain": "unknown"})
-        solid = make_row(self.root, "s", "hd10k", "train", self.rng,
+        solid = row_only("s", "hd10k", "train", self.rng,
                          [("litter", (5, 5, 30, 30))],
                          present={"litter": True, "liquid_stain": "unknown"})
-        clean = make_row(self.root, "c", "hd10k", "tune", self.rng,
+        clean = row_only("c", "hd10k", "tune", self.rng,
                          present={"litter": False, "liquid_stain": False})
-        taco = make_row(self.root, "t", "taco", "train", self.rng, [("litter", (5, 5, 30, 30))])
+        taco = row_only("t", "taco", "train", self.rng, [("litter", (5, 5, 30, 30))])
         keep, dropped, _ = train_detector.select([keyframe, solid, clean, taco], {"hd10k", "taco"}, classes)
         self.assertEqual([r["id"] for r in keep["train"]], ["s", "t"])
         self.assertEqual(dropped["all_unknown"], 1)
@@ -692,13 +719,13 @@ class Selection(unittest.TestCase):
 
     def test_real_rows_cannot_carry_crumb_or_mark(self):
         for cls in ("crumb", "mark", "loose"):
-            row = make_row(self.root, cls, "hd10k", "train", self.rng)
+            row = row_only(cls, "hd10k", "train", self.rng)
             row["objects"] = [{"class": cls, "box": [1.0, 1.0, 5.0, 5.0]}]
             with self.assertRaises(ValueError):
                 train_detector.select([row], {"hd10k"}, ["litter"])
 
     def test_ignore_regions_and_threshold_choice(self):
-        row = make_row(self.root, "p", "pack", "tune", self.rng, [("loose", (10, 10, 30, 30))],
+        row = row_only("p", "pack", "tune", self.rng, [("loose", (10, 10, 30, 30))],
                        ignore=[{"class": "loose", "box": [60.0, 60.0, 90.0, 90.0]}])
         dets = [("loose", 0.8, [12, 12, 28, 28]), ("loose", 0.7, [65, 65, 80, 80]),
                 ("loose", 0.4, [100, 10, 120, 30])]
