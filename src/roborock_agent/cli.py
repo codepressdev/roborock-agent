@@ -38,15 +38,26 @@ def _helper_alive() -> bool:
 
 
 def _start_helper() -> None:
-    config.ensure_home()
-    log = open(config.LOG_FILE, "ab")
-    subprocess.Popen([sys.executable, "-m", "roborock_agent.helper"], stdout=log, stderr=log, stdin=subprocess.DEVNULL,
-                     start_new_session=True, env={**os.environ, "PYTHONUNBUFFERED": "1"})
-    deadline = time.monotonic() + 90
+    deadline = time.monotonic() + 155  # include a possible quiet period after restart
+    child = None
     while time.monotonic() < deadline:
-        time.sleep(1)
         if _helper_alive():
             return
+        if child is None and (lock := config.claim_helper()):
+            # Close our copy after spawn. The child's copy keeps the same flock
+            # continuously through import, slow connect, service and cleanup.
+            with lock, config.LOG_FILE.open("ab") as log:
+                if _helper_alive():
+                    return
+                fd = lock.fileno()
+                child = subprocess.Popen(
+                    [sys.executable, "-m", "roborock_agent.helper"], stdout=log, stderr=log,
+                    stdin=subprocess.DEVNULL, start_new_session=True, pass_fds=(fd,),
+                    env={**os.environ, "PYTHONUNBUFFERED": "1", "ROBOROCK_AGENT_LOCK_FD": str(fd)},
+                )
+        if child is not None and child.poll() is not None:
+            break
+        time.sleep(0.25)
     sys.exit(f"The robot helper did not start. See {config.LOG_FILE}")
 
 

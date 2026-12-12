@@ -12,8 +12,13 @@ import logging
 import time
 
 import aioice.ice
-
-from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
+from aiortc import (
+    RTCConfiguration,
+    RTCIceServer,
+    RTCPeerConnection,
+    RTCSessionDescription,
+    VideoStreamTrack,
+)
 
 from .robot import Robot
 
@@ -52,8 +57,10 @@ class RobotVideoTrack(VideoStreamTrack):
             except asyncio.TimeoutError:
                 if self.robot.job_running():
                     continue  # never restart the camera mid-job; the browser keeps the last frame meanwhile
-                LOG.info("no robot frame for %ss, reopening the camera", STALL_S)
-                await self.robot.ensure_camera()
+                try:
+                    await self.robot.ensure_camera()
+                except Exception:
+                    LOG.info("waiting for camera recovery")
         self.robot.camera.last_used = time.monotonic()
         # Encode a copy: handing the decoder's own frame to an encoder stalls the robot's incoming stream.
         out = frame.reformat(format="rgb24")
@@ -68,51 +75,55 @@ class RobotVideoTrack(VideoStreamTrack):
 class StreamServer:
     def __init__(self, robot: Robot) -> None:
         self.robot = robot
-        self.peers: set[RTCPeerConnection] = set()
+        self.peers: dict[RTCPeerConnection, RobotVideoTrack] = {}
+        self._timeouts: dict[RTCPeerConnection, asyncio.TimerHandle] = {}
 
     @property
     def viewers(self) -> int:
         return sum(1 for pc in self.peers if pc.connectionState in ("new", "connecting", "connected"))
 
-    async def answer(self, offer_sdp: str) -> str:
-        """Answer one browser's offer; the camera is turned on first so video starts as soon as it connects."""
-        camera = asyncio.create_task(self.robot.ensure_camera())  # turns on while candidates are gathered
+    async def answer(self, offer_sdp: str) -> RTCPeerConnection:
+        """Each offer owns only its outgoing peer and subscription."""
+        if self.robot.camera is None:
+            raise RuntimeError("No camera.")
         pc = RTCPeerConnection(RTCConfiguration(iceServers=ICE_SERVERS))
-        self.peers.add(pc)
-        track = RobotVideoTrack(self.robot)
+        track = self.peers[pc] = RobotVideoTrack(self.robot)
 
         @pc.on("connectionstatechange")
         async def changed() -> None:
-            LOG.info("viewer connection %s", pc.connectionState)
-            if pc.connectionState in ("failed", "closed"):
-                track.stop()
-                self.peers.discard(pc)
-                await pc.close()
+            if pc.connectionState in ("failed", "closed", "disconnected"):
+                await self.drop(pc)
 
         try:
             await pc.setRemoteDescription(RTCSessionDescription(sdp=offer_sdp, type="offer"))
             if not any(t.kind == "video" for t in pc.getTransceivers()):
                 raise ValueError("The browser did not ask for video.")
-            pc.addTrack(track)  # takes the browser's receive-only video slot
-            await pc.setLocalDescription(await pc.createAnswer())  # waits until every local candidate is gathered
-            await camera
+            pc.addTrack(track)
+            async with asyncio.TaskGroup() as group:
+                group.create_task(self.robot.ensure_camera())
+                group.create_task(self._gather_candidates(pc))
+            if pc not in self.peers:
+                raise RuntimeError("Viewer disconnected.")
         except BaseException:
-            camera.cancel()
-            track.stop()
-            self.peers.discard(pc)
-            await pc.close()
+            await self.drop(pc)
             raise
-        # A browser that never connects (blocked network) is dropped after a minute.
-        asyncio.get_running_loop().call_later(60, self._drop_if_unconnected, pc, track)
-        return pc.localDescription.sdp
+        self._timeouts[pc] = asyncio.get_running_loop().call_later(60, self._drop_if_unconnected, pc)
+        return pc
 
-    def _drop_if_unconnected(self, pc: RTCPeerConnection, track: RobotVideoTrack) -> None:
+    async def _gather_candidates(self, pc) -> None:
+        await pc.setLocalDescription(await pc.createAnswer())
+
+    def _drop_if_unconnected(self, pc) -> None:
         if pc in self.peers and pc.connectionState != "connected":
+            asyncio.create_task(self.drop(pc))
+
+    async def drop(self, pc) -> None:
+        if timer := self._timeouts.pop(pc, None):
+            timer.cancel()
+        if track := self.peers.pop(pc, None):
             track.stop()
-            self.peers.discard(pc)
-            asyncio.ensure_future(pc.close())
+            await pc.close()
 
     async def close(self) -> None:
         for pc in list(self.peers):
-            await pc.close()
-        self.peers.clear()
+            await self.drop(pc)

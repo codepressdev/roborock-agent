@@ -1,0 +1,550 @@
+"""Offline tests using the V1 strategies and camera trait with a fake wire and clock."""
+
+import asyncio
+import base64
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, Mock, patch
+
+from roborock.devices.cache import DeviceCacheData
+from roborock.devices.rpc.v1_channel import RpcChannel
+from roborock.devices.traits.v1.camera import CameraTrait
+from roborock.exceptions import RoborockException
+from roborock.roborock_typing import RoborockCommand as C
+
+from roborock_agent import cloud, robot, stream, transport, viewer
+
+
+class Clock:
+    now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    async def sleep(self, delay):
+        self.now += delay
+        await asyncio.sleep(0)
+
+
+class Peer:
+    """aiortc stand-in for both the incoming preview and outgoing browsers."""
+
+    def __init__(self, *args, **kwargs):
+        self.connectionState = "new"
+        self.events = {}
+        self.localDescription = NS(sdp="fixture")
+
+    def on(self, event):
+        return lambda handler: self.events.update({event: handler})
+
+    def getTransceivers(self):
+        return [NS(kind="video")]
+
+    def addTrack(self, *args, **kwargs):
+        pass
+
+    addTransceiver = addTrack
+
+    async def createOffer(self, *args):
+        return self.localDescription
+
+    createAnswer = setLocalDescription = setRemoteDescription = addIceCandidate = createOffer
+
+    async def close(self):
+        self.connectionState = "closed"
+
+
+class Reliability(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.home = Path(tmp)
+        self.clock = Clock()
+        for module in (robot, cloud):
+            self.enterContext(patch.object(module, "time", NS(monotonic=self.clock)))
+        self.enterContext(patch.object(robot, "RUN_DIR", self.home))
+        self.enterContext(patch.object(robot, "NAMES_FILE", self.home / "names"))
+        self.enterContext(patch.object(robot, "_mqtt_client_id", return_value="fixture"))
+        self.enterContext(patch.object(robot, "_read_pattern", return_value="1234"))
+        self.enterContext(patch("aiortc.RTCPeerConnection", Peer))
+        self.enterContext(patch.object(stream, "RTCPeerConnection", Peer))
+        self.enterContext(patch.object(robot.mapviz, "render", return_value=b"map"))
+        self.r = robot.Robot()
+        self.r.cloud = self.scheduler()
+        self.trace = []
+        self.active = 0
+        self.peak = 0
+        self.fail_local = set()
+        self.responses = {}
+        self.enterContext(patch.object(RpcChannel, "_send_rpc", side_effect=self.wire))
+        cache = NS(get=AsyncMock(return_value=DeviceCacheData()), set=AsyncMock())
+        self.lan = NS(is_connected=True, connect=AsyncMock(), subscribe=AsyncMock(), close=Mock())
+        self.channel = transport.AgentChannel("fixture", NS(endpoint="fixture"), NS(health_manager=None),
+                                              lambda _: self.lan, cache)
+        self.channel.scheduler = self.r.cloud
+        self.channel._local_channel = self.lan
+        adaptive = self.channel.rpc_channel
+        md = NS(vacuum_position=NS(x=1, y=2, a=3), vacuum_room=1, charger=None,
+                rooms={1: NS(x0=0, y0=0, x1=3, y1=4)}, image=NS(data=None))
+        self.r.v1 = NS(
+            status=NS(refresh=lambda: adaptive.send_command(C.GET_STATUS), state_name="charging",
+                      battery=99, fan_power=None, water_box_mode=None, mop_mode=None, error_code_name=None),
+            rooms=NS(refresh=lambda: adaptive.send_command(C.GET_ROOM_MAPPING), room_map={1: NS(name="Test")}),
+            map_content=NS(refresh=lambda: self.channel.map_rpc_channel.send_command(C.GET_MAP_V1), map_data=md),
+            command=NS(send=lambda cmd, params: adaptive.send_command(cmd, params=params)),
+        )
+        self.viewer = viewer.Viewer(self.r)
+        self.stream = stream.StreamServer(self.r)
+        self.link = cloud.CloudLink(self.r, self.stream, self.viewer, "", "")
+        self.link._call = AsyncMock(return_value={})
+
+    def scheduler(self):
+        return transport.Scheduler(self.home / "retry", self.r._eligible, clock=self.clock,
+                                   sleep=self.clock.sleep, wall=self.clock)
+
+    def camera(self):
+        trait = CameraTrait()
+        trait._rpc_channel = self.channel.mqtt_rpc_channel
+        self.r.camera = robot.Camera(trait)
+        self.responses.update({
+            C.GET_TURN_SERVER: {"urls": ["turn:fixture"]},
+            C.GET_DEVICE_SDP: {"type": "answer", "sdp": "fixture"},
+        })
+        return self.r.camera
+
+    def frame(self):
+        cam = self.r.camera
+        cam.last_frame_at = self.clock()
+        cam.frame_no += 1
+        cam._got_frame.set()
+        cam.latest_jpeg = Mock(return_value=b"still")
+        cam.jpeg = AsyncMock(return_value=b"still")
+
+    async def wire(self, strategy, request, logger):
+        op = request.method
+        self.trace.append((self.clock(), strategy.name, op))
+        if strategy.name == "local":
+            if op in self.fail_local:
+                raise RoborockException("LAN error") from TimeoutError()
+            return {}
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        try:
+            await asyncio.sleep(0)
+            if op == C.GET_NETWORK_INFO:
+                return {"ip": "127.0.0.1"}
+            value = self.responses.get(op, {})
+            if callable(value):
+                return await value()
+            return value
+        finally:
+            self.active -= 1
+
+    @property
+    def mqtt(self):
+        return [(t, op) for t, mode, op in self.trace if mode == "mqtt"]
+
+    async def timeout(self):
+        raise RoborockException("sensitive detail") from TimeoutError()
+
+    async def test_connect_fallback_coalescing_and_map_gaps(self):
+        channel = self.channel
+        channel._local_channel = None
+        await channel._local_connect()
+        self.lan.connect.assert_awaited_once()
+        self.fail_local.update((C.GET_STATUS, "app_rc_move"))
+        await asyncio.gather(self.r.status(), self.r.status())
+        with self.assertRaises(RoborockException):
+            await self.r._send("app_rc_move")
+        self.assertEqual(self.r.cloud.retry_s, 0)
+        self.fail_local.clear()
+        await asyncio.gather(self.r.map("Test"), self.r.rooms(), self.r.status())
+        await self.r.map()
+        await asyncio.gather(channel.mqtt_rpc_channel.send_command(C.GET_DEVICE_SDP),
+                             channel.mqtt_rpc_channel.send_command(C.GET_TURN_SERVER))
+        self.assertEqual(self.peak, 1)
+        self.assertEqual(self.mqtt[:4], [(0, C.GET_NETWORK_INFO), (1.5, C.GET_STATUS),
+                                        (6.5, C.GET_MAP_V1), (16.5, C.GET_MAP_V1)])
+        self.assertEqual([t for t, _ in self.mqtt[4:]], [21.5, 23])
+        self.assertCountEqual([op for _, op in self.mqtt[4:]], [C.GET_DEVICE_SDP, C.GET_TURN_SERVER])
+
+    async def test_no_camera_upload_failure_and_fresh_navigation(self):
+        self.assertIsNone((await self.r.status())["position"])
+        self.assertEqual(self.mqtt, [])
+        self.link._call.side_effect = [OSError(), {}, {}]
+        with self.assertRaises(OSError):
+            await asyncio.gather(self.link._push_map(), self.viewer._refresh_map())
+        self.assertNotIn("map", self.link._sent)
+        self.assertEqual(self.viewer._map_png, b"map")
+        self.clock.now = 1
+        await self.link._push_map()
+        self.assertEqual(self.link._sent["map"], 0)
+        self.assertEqual((await self.r.status())["room"], "Test")
+        self.clock.now = 59
+        await self.link._push_map()
+        self.assertEqual(self.link._call.await_count, 2)
+        self.clock.now = 60
+        await asyncio.gather(self.link._push_map(), self.viewer._refresh_map())
+        self.assertEqual(self.mqtt, [(0, C.GET_MAP_V1), (60, C.GET_MAP_V1)])
+        self.r._room_target = Mock(return_value=(1, 2))
+        await self.r.go_to(room="Test")
+        self.assertEqual(self.mqtt[-1], (70, C.GET_MAP_V1))
+        self.responses[C.GET_MAP_V1] = self.timeout
+        for call in (self.r.go_to(room="Test"), self.r.coverage(0, 0, 1, 1), self.r.clean_here()):
+            with self.assertRaises(transport.CloudBusy):
+                await call
+        self.r._room_target.assert_called_once()
+        self.assertEqual(self.link._sent["map"], 60)
+        self.assertEqual(self.r.snapshot.captured, 70)
+
+    async def test_shared_preview_cancellation_stall_and_responsive_lan(self):
+        cam = self.camera()
+        waiting, resume = asyncio.Event(), asyncio.Event()
+
+        async def ice():
+            waiting.set()
+            await resume.wait()
+            self.frame()
+            return []
+
+        self.responses[C.GET_DEVICE_ICE] = ice
+        first = asyncio.create_task(self.stream.answer("a"))
+        second = asyncio.create_task(self.stream.answer("b"))
+        watch = asyncio.create_task(self.viewer._refresh_map())
+        look = asyncio.create_task(self.r.look())
+        still = asyncio.create_task(self.link._push_still())
+        await asyncio.wait_for(waiting.wait(), 2)
+        self.assertFalse(cam.is_open)
+        first.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await first
+        self.assertEqual(cam.subscribers, 1)
+        self.assertFalse(second.done())
+        with self.assertRaises(RuntimeError):
+            await self.r.map()
+        await asyncio.wait_for(asyncio.gather(self.link._push_status(), self.r.stop()), 0.5)
+        self.assertTrue(any(op == "app_pause" for _, _, op in self.trace))
+        self.assertNotIn(C.GET_MAP_V1, [op for _, op in self.mqtt])
+        resume.set()
+        pc, _, photo, _ = await asyncio.gather(second, watch, look, still)
+        self.assertEqual(photo, b"still")
+        self.assertEqual(self.link._frame, 1)
+        self.assertEqual(self.mqtt, [(0, C.START_CAMERA_PREVIEW), (1.5, C.GET_TURN_SERVER),
+                                     (3, C.SEND_SDP_TO_ROBOT), (4.5, C.GET_DEVICE_SDP),
+                                     (6, C.GET_DEVICE_ICE), (11, C.GET_MAP_V1)])
+        other = await self.stream.answer("c")
+        pc.connectionState = "failed"
+        await pc.events["connectionstatechange"]()
+        self.assertEqual(self.stream.viewers, 1)
+        self.assertEqual(cam.subscribers, 1)
+        self.clock.now += 10
+        await asyncio.gather(self.r.ensure_camera(), self.r.ensure_camera())
+        self.assertEqual(sum(op == C.START_CAMERA_PREVIEW for _, op in self.mqtt), 2)
+        await self.stream.drop(other)
+        self.assertEqual(cam.subscribers, 0)
+        self.assertTrue(cam.is_open)
+
+    async def test_wrapped_timeout_cooldown_restart_and_one_recovery(self):
+        cam = self.camera()
+        self.responses[C.GET_TURN_SERVER] = self.timeout
+        await self.link._answer({"id": 1, "sdp": "offer"})
+        self.assertFalse(cam.is_open)
+        self.assertEqual(cam.subscribers, 0)
+        self.assertEqual(self.link._call.call_args.args[-1], {"id": 1, "error": "Cloud busy. Retrying in 75 s."})
+        self.clock.now += 7.2
+        await self.link._push_status()
+        self.assertEqual(self.link._call.call_args.args[-1]["status"]["cloud_retry_s"], 68)
+        self.r.cloud = self.channel.scheduler = self.scheduler()
+        cam._trait._rpc_channel = self.channel.mqtt_rpc_channel
+        await self.link._answer({"id": 2, "sdp": "offer"})
+        self.assertEqual(self.link._call.call_args.args[-1]["error"], "Cloud busy. Retrying in 68 s.")
+        await self.link._push_map()
+        await self.r._cleanup_preview()
+        with self.assertRaises(RoborockException):
+            await self.channel._get_networking_info(prefer_cache=False)
+        self.assertEqual(len(self.mqtt), 2)
+        self.clock.now = 76.5
+        self.assertNotIn("cloud_retry_s", await self.r.status())
+        self.camera_ready(cam)
+        await asyncio.gather(self.r.ensure_camera(), self.r.ensure_camera())
+        self.assertEqual(self.mqtt[2:4], [(76.5, C.STOP_CAMERA_PREVIEW), (78, C.START_CAMERA_PREVIEW)])
+        self.assertTrue(cam.is_open)
+
+    def camera_ready(self, cam):
+        async def ice():
+            self.frame()
+            return []
+        self.responses[C.GET_TURN_SERVER] = {"urls": ["turn:fixture"]}
+        self.responses[C.GET_DEVICE_ICE] = ice
+
+    async def test_late_ice_timeout_keeps_frames_and_quiets_maps(self):
+        cam = self.camera()
+
+        async def late():
+            if not hasattr(self, "seen"):
+                self.seen = True
+                return [base64.b64encode(b'{"candidate":"1 1 udp 42 127.0.0.1 1234 typ host"}').decode()]
+            asyncio.get_running_loop().call_soon(self.frame)
+            await self.timeout()
+
+        self.responses[C.GET_DEVICE_ICE] = late
+        await asyncio.wait_for(self.r.ensure_camera(), 2)
+        await self.r.ensure_camera()
+        await self.link._push_map()
+        self.assertTrue(cam.is_open)
+        self.assertEqual(self.r.cloud.retry_s, 75)
+        self.assertEqual(self.mqtt[-2:], [(6, C.GET_DEVICE_ICE), (7.5, C.GET_DEVICE_ICE)])
+        await self.r.close()
+        self.assertEqual(len(self.mqtt), 6)
+        self.assertFalse(cam.is_open)
+
+    async def test_job_and_failed_status_prevent_cycles_and_shutdown_stop(self):
+        cam = self.camera()
+        self.camera_ready(cam)
+        await self.r.ensure_camera()
+        self.clock.now += 200
+        self.r.v1.status.state_name = "cleaning"
+        for call in (self.r.ensure_camera(), self.r.close_camera(), self.r.close_camera(idle=True)):
+            with self.assertRaises(RuntimeError):
+                await call
+        self.r.v1.status.state_name = "charging"
+        self.r.v1.status.refresh = AsyncMock(side_effect=TimeoutError)
+        for call in (self.r.ensure_camera(), self.r.close_camera()):
+            with self.assertRaises(TimeoutError):
+                await call
+        self.assertTrue(cam.is_open)
+        self.assertTrue(self.r.job_running())
+        await self.r.close()
+        self.assertFalse(cam.is_open)
+        self.assertNotIn(C.STOP_CAMERA_PREVIEW, [op for _, op in self.mqtt])
+
+    async def test_job_begins_while_waiting_for_cloud_gap(self):
+        self.camera()
+        await self.r.map()
+
+        async def begin(delay):
+            await self.r.dock()
+            await self.clock.sleep(delay)
+
+        self.r.cloud.sleep = begin
+        with self.assertRaises(RoborockException):
+            await self.r.ensure_camera()
+        self.assertEqual(self.mqtt, [(0, C.GET_MAP_V1)])
+
+    async def test_local_driving_invalidates_a_pending_target(self):
+        waiting, resume = asyncio.Event(), asyncio.Event()
+
+        async def slow_map():
+            waiting.set()
+            await resume.wait()
+
+        self.responses[C.GET_MAP_V1] = slow_map
+        self.r._room_target = Mock(return_value=(1, 2))
+        target = asyncio.create_task(self.r.go_to(room="Test"))
+        await asyncio.wait_for(waiting.wait(), 1)
+        with patch.object(robot, "asyncio", wraps=asyncio) as loop:
+            loop.sleep = AsyncMock()
+            await asyncio.wait_for(self.r.move(0.1), 1)
+        await asyncio.wait_for(self.r.stop(), 1)
+        resume.set()
+        with self.assertRaisesRegex(RuntimeError, "Robot changed"):
+            await target
+        self.assertEqual([op for _, mode, op in self.trace if mode == "local"],
+                         ["app_rc_start", "app_rc_move", "app_rc_end", C.GET_ROOM_MAPPING])
+
+    async def test_stall_resolves_during_gap(self):
+        cam = self.camera()
+        self.camera_ready(cam)
+        await self.r.ensure_camera()
+        self.clock.now += 10
+        await self.r.map()
+
+        async def recover(delay):
+            await self.clock.sleep(delay)
+            self.frame()
+
+        self.r.cloud.sleep = recover
+        await self.r.ensure_camera()
+        self.assertTrue(cam.is_open)
+        self.assertEqual(self.mqtt[-1][1], C.GET_MAP_V1)
+
+    async def test_failed_final_lan_check_cannot_fall_back_inside_scheduler(self):
+        self.camera()
+        self.r.dev = self.channel
+        await self.r.map()
+
+        async def fail(delay):
+            await self.clock.sleep(delay)
+            self.fail_local.add(C.GET_STATUS)
+
+        self.r.cloud.sleep = fail
+        with self.assertRaises(RoborockException):
+            await asyncio.wait_for(self.r.ensure_camera(), 1)
+        self.assertTrue(self.r.job_running())
+        self.assertEqual(self.mqtt, [(0, C.GET_MAP_V1)])
+        self.assertEqual(self.r.cloud.retry_s, 0)
+
+    async def test_setup_failure_during_job_defers_cleanup(self):
+        cam = self.camera()
+
+        async def fail():
+            self.r.v1.status.state_name = "cleaning"
+            raise RoborockException("failure")
+
+        self.responses[C.GET_DEVICE_SDP] = fail
+        with self.assertRaises(RoborockException):
+            await self.r.ensure_camera()
+        self.assertIsNone(cam._pc)
+        self.assertTrue(cam._started)
+        self.assertNotIn(C.STOP_CAMERA_PREVIEW, [op for _, op in self.mqtt])
+        self.r.v1.status.state_name = "idle"
+        await self.r.close_camera(idle=True)
+        self.assertEqual(self.mqtt[-1][1], C.STOP_CAMERA_PREVIEW)
+        self.assertFalse(cam._started)
+
+    async def test_raw_timeout_and_waiters_do_not_retry(self):
+        async def fail():
+            raise TimeoutError()
+
+        self.responses[C.GET_DEVICE_SDP] = fail
+        rpc = self.channel.mqtt_rpc_channel
+        errors = await asyncio.gather(rpc.send_command(C.GET_DEVICE_SDP),
+                                      rpc.send_command(C.GET_TURN_SERVER), return_exceptions=True)
+        self.assertTrue(all(isinstance(e, transport.CloudBusy) for e in errors))
+        self.assertEqual(self.r.cloud.retry_s, 75)
+        self.assertEqual(self.mqtt, [(0, C.GET_DEVICE_SDP)])
+
+    async def test_map_timeout_leaves_stream_and_stills_running(self):
+        cam = self.camera()
+        self.camera_ready(cam)
+        await self.r.ensure_camera()
+        await self.link._push_still()
+        self.responses[C.GET_MAP_V1] = self.timeout
+        with self.assertRaises(transport.CloudBusy):
+            await self.link._push_map()
+        self.clock.now += 5
+        self.frame()
+        self.link._push()
+        await asyncio.gather(*self.link._work.values())
+        self.assertTrue(cam.is_open)
+        self.assertEqual(self.link._frame, 2)
+        self.assertEqual(self.link._sent["status"], 16)
+        self.assertEqual(self.mqtt[-1], (11, C.GET_MAP_V1))
+        await self.link._push_still()
+        self.assertEqual(self.link._call.await_count, 3)
+
+    async def test_failed_answer_upload_releases_only_that_peer(self):
+        cam = self.camera()
+        self.camera_ready(cam)
+        pc = await self.stream.answer("a")
+        self.link._call.side_effect = OSError()
+        with self.assertRaises(OSError):
+            await self.link._answer({"id": 1, "sdp": "b"})
+        self.assertEqual(list(self.stream.peers), [pc])
+        self.assertEqual(cam.subscribers, 1)
+        await self.stream.close()
+        self.assertEqual(cam.subscribers, 0)
+        self.assertTrue(cam.is_open)
+
+    async def test_manager_paces_discovery_before_traits_are_ready(self):
+        from roborock.devices.cache import CacheData
+
+        product = NS(category=transport.RoborockCategory.VACUUM, product_nickname=None,
+                     supported_schema_ids=set(), summary_info=Mock())
+        device = NS(duid="fixture", name="fixture", pv="1.0", local_key="fixture", summary_info=Mock())
+        home = NS(device_products={"fixture": (device, product)}, rooms_name_map={}, received_devices=[])
+        cache = NS(get=AsyncMock(return_value=CacheData(home_data=home)), set=AsyncMock())
+        params = NS(user_data=NS(rriot=None, region=None))
+        self.responses[C.APP_GET_INIT_STATUS] = [{"local_info": {"location": "fixture"}, "feature_info": [], "new_feature_info": 8}]
+        self.responses[C.GET_STATUS] = [{"state": 8}]
+        self.fail_local.update((C.GET_STATUS, C.APP_GET_INIT_STATUS))
+        self.lan.subscribe.return_value = Mock()
+        mqtt = NS(subscribe=AsyncMock(return_value=Mock()), health_manager=None, is_connected=True)
+        for name, value in {
+            "create_web_api_wrapper": Mock(),
+            "create_security_data": NS(endpoint="fixture"),
+            "create_mqtt_params": NS(),
+            "create_lazy_mqtt_session": NS(close=AsyncMock()),
+            "create_local_session": lambda _: self.lan,
+            "MqttChannel": mqtt,
+        }.items():
+            self.enterContext(patch.object(transport, name, return_value=value))
+        manager = await transport.device_manager(params, cache, self.r.cloud)
+        try:
+            dev, = await manager.discover_devices()
+            self.assertTrue(dev.is_local_connected)
+            self.assertIsNotNone(dev.v1_properties.camera)
+            self.camera()
+            await dev.v1_properties.camera.rpc_channel.send_command(C.GET_DEVICE_ICE)
+            self.assertEqual(self.mqtt, [(0, C.GET_NETWORK_INFO), (1.5, C.APP_GET_INIT_STATUS),
+                                         (3, C.GET_STATUS), (4.5, C.GET_DEVICE_ICE)])
+        finally:
+            await manager.close()
+
+    async def test_poll_and_map_can_hang_without_delaying_status_or_answers(self):
+        cam = self.camera()
+        self.camera_ready(cam)
+        await self.r.ensure_camera()
+        self.link.viewer_at = self.clock()
+        polling, uploading = asyncio.Event(), asyncio.Event()
+        answered, status = asyncio.Event(), asyncio.Event()
+
+        async def request(method, path, body=None):
+            if method == "GET":
+                polling.set()
+                await asyncio.Event().wait()
+            elif "map_png_b64" in body:
+                uploading.set()
+                await asyncio.Event().wait()
+            elif "status" in body:
+                status.set()
+            elif path == "/helper/answer":
+                answered.set()
+            return {}
+
+        self.link._call = request
+        self.link._loops = [asyncio.create_task(self.link._run()), asyncio.create_task(self.link._publish())]
+        try:
+            await asyncio.wait_for(asyncio.gather(polling.wait(), uploading.wait()), 1)
+            self.link._schedule("offer", self.link._answer, {"id": 1, "sdp": "a"})
+            await asyncio.wait_for(asyncio.gather(status.wait(), answered.wait()), 1)
+            self.assertNotIn("map", self.link._sent)
+        finally:
+            await self.link.close()
+            await self.stream.close()
+        self.assertFalse(self.link._work)
+
+    async def test_manual_mode_ends_before_fresh_target_lookup(self):
+        self.r._rc_active = True
+        with patch.object(robot, "asyncio", wraps=asyncio) as loop:
+            loop.sleep = AsyncMock()
+            await self.r.clean_here()
+        self.assertEqual([op for _, _, op in self.trace],
+                         ["app_rc_end", C.GET_MAP_V1, C.GET_ROOM_MAPPING, "app_zoned_clean"])
+
+    async def test_busy_robot_without_preview_still_gets_a_map(self):
+        self.camera()
+        self.r.v1.status.state_name = "cleaning"
+        await asyncio.gather(self.link._push_map(), self.viewer._refresh_map())
+        self.assertEqual(self.mqtt, [(0, C.GET_MAP_V1)])
+        self.assertEqual(self.viewer._map_png, b"map")
+        self.assertEqual(self.link._sent["map"], 0)
+
+    async def test_still_uses_each_received_frame_at_most_once(self):
+        from PIL import Image
+
+        cam = self.camera()
+        cam._pc = Peer()
+        frames = asyncio.Queue()
+        cam._reader = asyncio.create_task(cam._read(NS(recv=frames.get)))
+        self.assertIsNone(cam.latest_jpeg())
+        await frames.put(NS(to_image=lambda: Image.new("RGB", (2, 2))))
+        await asyncio.wait_for(cam._got_frame.wait(), 1)
+        await self.link._push_still()
+        encoded = self.link._call.call_args.args[-1]["camera_jpeg_b64"]
+        self.assertTrue(base64.b64decode(encoded).startswith(b"\xff\xd8"))
+        await self.link._push_still()
+        self.link._call.assert_awaited_once()
+        await cam.close_local()
+        self.assertIsNone(cam.latest_jpeg())

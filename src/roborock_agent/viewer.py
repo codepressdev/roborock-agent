@@ -15,8 +15,6 @@ from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
 
-from . import mapviz
-
 if TYPE_CHECKING:
     from .robot import Robot
 
@@ -83,6 +81,7 @@ class Viewer:
         self._map_png: bytes | None = None
         self._map_version = 0
         self._refresher: asyncio.Task | None = None
+        self._map_task: asyncio.Task | None = None
         self.runner: web.AppRunner | None = None
         self.port: int | None = None
         self.last_seen = 0.0  # last time a viewer page polled
@@ -114,8 +113,10 @@ class Viewer:
         raise RuntimeError(f"No free port for the live viewer between {port} and {port + 9}.")
 
     async def close(self) -> None:
-        if self._refresher:
-            self._refresher.cancel()
+        tasks = [t for t in (self._refresher, self._map_task) if t]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         if self.runner:
             await self.runner.cleanup()
 
@@ -128,17 +129,20 @@ class Viewer:
         self._viewer_joined()
         try:
             await self.robot.ensure_camera()
-        except Exception as e:  # camera busy in the app, wrong pattern, offline
+        except asyncio.CancelledError:
             self._viewer_left()
-            return web.Response(status=503, text=f"Camera unavailable: {e}")
+            raise
+        except Exception:  # camera busy in the app, wrong pattern, offline
+            self._viewer_left()
+            return web.Response(status=503, text="Camera unavailable.")
         resp = web.StreamResponse(headers={"Content-Type": "multipart/x-mixed-replace; boundary=frame",
                                            "Cache-Control": "no-store"})
-        await resp.prepare(request)
         cam = self.robot.camera
         last = -1
         try:
+            await resp.prepare(request)
             while True:
-                if not cam.is_open:  # closed by `camera-off` or an error: reopen
+                if self.robot.camera_stalled():
                     await self.robot.ensure_camera()
                 cam.last_used = self.last_seen = time.monotonic()
                 if cam.frame_no != last and (jpg := cam.latest_jpeg()):
@@ -148,8 +152,8 @@ class Viewer:
                 await asyncio.sleep(1 / STREAM_FPS)
         except (ConnectionResetError, asyncio.CancelledError):
             pass
-        except Exception as e:
-            LOG.warning("stream ended: %s", e)
+        except Exception:
+            LOG.info("stream ended")
         finally:
             self._viewer_left()
         return resp
@@ -185,23 +189,21 @@ class Viewer:
         if self._refresher is None or self._refresher.done():
             self._refresher = asyncio.create_task(self._refresh_loop())
 
+    async def _refresh_map(self) -> None:
+        try:
+            snap = await self.robot.watch_map()
+            if snap and snap.png is not self._map_png:
+                self._map_png = snap.png
+                self._map_version += 1
+        except Exception:
+            LOG.info("map refresh deferred")
+
     async def _refresh_loop(self) -> None:
-        idle_since = None
-        while True:
+        while self.viewers or time.monotonic() - self.last_seen < 60:
+            if not self._map_task or self._map_task.done():
+                self._map_task = asyncio.create_task(self._refresh_map())
             try:
                 self._status = await self.robot.status()
-                md = self.robot.v1.map_content.map_data  # refreshed by status()
-                pos = md.vacuum_position
-                marks = [(pos.x, pos.y, "robot")] if pos else []
-                self._map_png = mapviz.render(md, md.image.data, marks=marks, grid_mm=2000)
-                self._map_version += 1
-            except Exception as e:
-                LOG.warning("viewer refresh failed: %s", e)
-            # Stop polling the robot a minute after the last page closes.
-            if self.viewers == 0:
-                idle_since = idle_since or time.monotonic()
-                if time.monotonic() - idle_since > 60:
-                    return
-            else:
-                idle_since = None
+            except Exception:
+                LOG.info("status refresh failed")
             await asyncio.sleep(STATE_REFRESH_S)

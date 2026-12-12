@@ -41,3 +41,24 @@ def read_env(path: pathlib.Path) -> dict[str, str]:
             k, v = line.split("=", 1)
             out[k.strip()] = v.strip().strip('"').strip("'")
     return out
+
+
+def claim_helper():
+    """Claim one home. An auto-started helper inherits the launcher's locked file."""
+    import fcntl
+
+    ensure_home()
+    path = RUN_DIR / "helper.lock"
+    fd = os.environ.pop("ROBOROCK_AGENT_LOCK_FD", None)
+    lock = os.fdopen(int(fd), "ab") if fd else path.open("ab")
+    try:
+        if not os.path.samestat(os.fstat(lock.fileno()), path.stat()):
+            raise RuntimeError("Wrong helper lock.")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        return None
+    except BaseException:
+        lock.close()
+        raise
+    return lock
