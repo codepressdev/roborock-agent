@@ -14,6 +14,7 @@ import logging
 import math
 import time
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -25,7 +26,7 @@ from roborock.roborock_typing import RoborockCommand as C
 
 from . import mapviz
 from .config import AUTH_FILE, CACHE_FILE, CAMERA_FILE, NAMES_FILE, RUN_DIR
-from .transport import CloudBusy, Scheduler, device_manager
+from .transport import AgentChannel, CloudBusy, Scheduler, device_manager
 
 LOG = logging.getLogger("roborock_agent")
 
@@ -34,6 +35,7 @@ MAX_TURN_DEG_S = 90.0
 MAX_MOVE_MS = 3000
 CAMERA_IDLE_S = 120
 CAMERA_STALL_S = 8
+CAMERA_RETRY_S = 15
 MAP_INTERVAL_S = 60
 JOB_CHECK_S = 10
 JOB_COMMANDS = {"app_goto_target", "app_zoned_clean", "app_segment_clean", "app_spot", "app_charge", "app_start"}
@@ -71,8 +73,11 @@ def _observe(task: asyncio.Task) -> None:
 class Camera:
     """One WebRTC viewing session that keeps the newest video frame."""
 
-    def __init__(self, trait: Any) -> None:
-        self._trait = trait
+    def __init__(self, trait: Any, channel: AgentChannel | None = None) -> None:
+        self._trait = self._mqtt_trait = trait
+        self._channel = channel
+        self._local_trait = channel.local_camera() if channel else None
+        self._retry_at = 0.0
         self._pc = None
         self._latest = None
         self._reader: asyncio.Task | None = None
@@ -84,6 +89,16 @@ class Camera:
         self.last_frame_at = 0.0
         self._jpeg_cache: tuple[int, bytes] | None = None
         self._subscribers: set[asyncio.Queue] = set()
+
+    @property
+    def local(self) -> bool:
+        return self._trait is self._local_trait
+
+    def select_transport(self) -> None:
+        # Only choose for a new session. An acknowledged preview owns its
+        # transport until stop succeeds, including deferred cleanup.
+        connected = self._channel and self._channel.is_local_connected
+        self._trait = self._local_trait if connected else self._mqtt_trait
 
     def subscribe(self) -> asyncio.Queue:
         """A queue that always holds only the newest frame, for a live-video relay."""
@@ -117,9 +132,11 @@ class Camera:
             from aiortc.mediastreams import AudioStreamTrack
             from roborock.protocols.camera_signaling import decode_ice_candidates
 
-            turn = await self._trait.get_turn_server()
-            servers = [RTCIceServer(urls="stun:stun.l.google.com:19302"),
-                       RTCIceServer(urls=turn.urls, username=turn.username, credential=turn.credential)]
+            servers = []
+            if not self.local:
+                turn = await self._trait.get_turn_server()
+                servers = [RTCIceServer(urls="stun:stun.l.google.com:19302"),
+                           RTCIceServer(urls=turn.urls, username=turn.username, credential=turn.credential)]
             pc = RTCPeerConnection(RTCConfiguration(iceServers=servers))
             self._pc = pc
             # The robot expects audio first, then video, both send-and-receive, like the Roborock app.
@@ -232,6 +249,10 @@ class Camera:
         try:
             await self._trait.stop_preview()
             self._started = False
+        except Exception:
+            if self.local and (when is None or when()):
+                self._retry_at = time.monotonic() + CAMERA_RETRY_S
+            raise
         finally:
             self.can_stop = None
 
@@ -285,7 +306,7 @@ class Robot:
             remove()
         self.v1 = self.dev.v1_properties
         if self.v1.camera is not None:
-            self.camera = Camera(self.v1.camera)
+            self.camera = Camera(self.v1.camera, self.dev._channel)
         self._idle_task = asyncio.create_task(self._close_idle_camera())
 
     async def close(self) -> None:
@@ -313,16 +334,20 @@ class Robot:
 
     async def _eligible(self, op: str) -> bool:
         # Checked at dispatch, even after a queue or spacing delay.
-        if op in (C.START_CAMERA_PREVIEW, C.STOP_CAMERA_PREVIEW):
+        if op == C.GET_DEVICE_ICE and (self.camera is None or self.camera.is_open):
+            return False
+        signaling = op in (C.SEND_SDP_TO_ROBOT, C.GET_DEVICE_SDP, C.GET_DEVICE_ICE)
+        if op in (C.START_CAMERA_PREVIEW, C.STOP_CAMERA_PREVIEW) or (signaling and self.camera and self.camera.local):
             if self.job_running():
                 return False
             if self.dev and self.dev.is_local_connected and time.monotonic() - self._job_checked >= 1:
                 await self._refresh_job_state()
+                if op == C.GET_DEVICE_ICE and self.camera.is_open:
+                    return False  # a frame arrived during the status read
+            if self.job_running() or time.monotonic() - self._job_checked >= JOB_CHECK_S:
+                return False
             if op == C.STOP_CAMERA_PREVIEW and self.camera.can_stop and not self.camera.can_stop():
                 return False
-            return not self.job_running() and time.monotonic() - self._job_checked < JOB_CHECK_S
-        if op == C.GET_DEVICE_ICE:
-            return self.camera is not None and not self.camera.is_open
         if op in (C.GET_MAP_V1, C.GET_ROOM_MAPPING):
             return not self._starting()
         return True
@@ -340,7 +365,10 @@ class Robot:
 
     async def _guard(self) -> None:
         self.cloud.check()
-        await self._refresh_job_state()
+        if time.monotonic() < self.camera._retry_at:
+            raise RuntimeError("Camera temporarily unavailable.")
+        with self.cloud.local_only() if self.camera.local else nullcontext():
+            await self._refresh_job_state()
         if self.job_running():
             raise RuntimeError("The camera stays unchanged during a job or when robot state is unknown.")
 
@@ -756,6 +784,7 @@ class Robot:
                         return
                     raise
                 await cam.close_local()
+            cam.select_transport()
             await self._guard()
             try:
                 async with asyncio.timeout(45):
@@ -763,6 +792,8 @@ class Robot:
             except BaseException:
                 if not self._closing:
                     await self._cleanup_preview()
+                    if cam.local:
+                        cam._retry_at = time.monotonic() + CAMERA_RETRY_S
                 raise
 
     async def close_camera(self, *, idle: bool = False) -> None:
