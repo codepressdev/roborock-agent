@@ -274,6 +274,10 @@ class Snapshot:
     png: bytes | None = None
 
 
+class MoveInterrupted(RuntimeError):
+    """The helper withdrew a manual request, possibly after sending it."""
+
+
 class Robot:
     def __init__(self) -> None:
         self._mgr = None
@@ -281,8 +285,11 @@ class Robot:
         self.v1 = None
         self.camera: Camera | None = None
         self._rc_active = False
+        self._end_failed = False
         self._seq = 0
         self._lock = asyncio.Lock()
+        self._control_generation = 0
+        self._interrupt = asyncio.Event()
         self._idle_task: asyncio.Task | None = None
         self._camera_lock = asyncio.Lock()
         self.camera_generation = 0
@@ -329,16 +336,24 @@ class Robot:
 
     async def close(self) -> None:
         self._closing = True
+        self._interrupt_moves()
         tasks = [t for t in (self._idle_task, self._startup, self._watch_task, self._map_task) if t]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         try:
+            # Never hold the camera lock while waiting for a control reply.
+            # Local teardown can run immediately, but stopping the robot's
+            # preview needs a fresh job check after manual mode ends.
+            try:
+                async with self._camera_lock:
+                    if self.camera:
+                        await self.camera.close_local()
+            finally:
+                async with self._lock:
+                    if self._rc_active and not self._end_failed:
+                        await self._control_write("app_rc_end")
             async with self._camera_lock:
-                if self.camera:
-                    await self.camera.close_local()
-                if self._rc_active:
-                    await self._rc_end()
                 if self.camera:
                     await self._cleanup_preview()
         finally:
@@ -651,9 +666,37 @@ class Robot:
         return await self.status()
 
     # ---- motion ----------------------------------------------------------
+    @property
+    def control_generation(self) -> int:
+        """Capture before preflight and pass to move to honor intervening stops."""
+        return self._control_generation
+
+    def _interrupt_moves(self) -> None:
+        self._control_generation += 1
+        self._interrupt.set()
+
+    def _check_move(self, generation: int) -> None:
+        if self._closing or generation != self._control_generation or self._interrupt.is_set():
+            raise MoveInterrupted("Manual move interrupted. Motion may already have started. Confirm stop before driving.")
+
+    async def _manual_wait(self, generation: int, delay: float) -> None:
+        self._check_move(generation)
+        try:
+            async with asyncio.timeout(delay):
+                await self._interrupt.wait()
+        except TimeoutError:
+            pass
+        except asyncio.CancelledError:
+            if generation == self.control_generation:
+                self._interrupt_moves()
+            raise
+        self._check_move(generation)
+
     async def _end_manual(self) -> None:
+        if self._end_failed:
+            raise RuntimeError("Manual exit unconfirmed. Request stop first.")
         if self._rc_active:
-            await self._rc_end()
+            await self._control_write("app_rc_end")
             await asyncio.sleep(0.5)
 
     async def _target_map(self) -> Snapshot:
@@ -682,33 +725,92 @@ class Robot:
             result = await self._send("app_goto_target", [int(x), int(y)])
             return {"target": {"x": int(x), "y": int(y)}, "robot_reply": result}
 
-    async def move(self, speed: float, turn: float = 0.0, ms: int = 1000) -> dict[str, Any]:
+    async def move(self, speed: float, turn: float = 0.0, ms: int = 1000, *,
+                   control_generation: int | None = None) -> dict[str, Any]:
+        generation = self.control_generation if control_generation is None else control_generation
+        self._check_move(generation)
         speed = max(-MAX_SPEED, min(MAX_SPEED, float(speed)))
         turn = max(-MAX_TURN_DEG_S, min(MAX_TURN_DEG_S, float(turn)))
         ms = max(100, min(MAX_MOVE_MS, int(ms)))
         async with self._lock:
+            self._check_move(generation)
             if not self._rc_active:
-                await self._send("app_rc_start")
-                self._rc_active = True
-                await asyncio.sleep(1.0)
+                await self._control_write("app_rc_start", generation=generation)
+                await self._manual_wait(generation, 1.0)
             self._seq += 1
-            reply = await self._send("app_rc_move", [{"velocity": round(speed, 3), "omega": round(math.radians(turn), 3),
-                                                      "duration": ms, "seqnum": self._seq}])
-            await asyncio.sleep(ms / 1000 + 0.2)
+            params = [{"velocity": round(speed, 3), "omega": round(math.radians(turn), 3),
+                       "duration": ms, "seqnum": self._seq}]
+            reply = await self._control_write("app_rc_move", params, generation=generation)
+            await self._manual_wait(generation, ms / 1000 + 0.2)
             return {"speed_m_s": speed, "turn_deg_s": turn, "ms": ms, "robot_reply": reply}
 
-    async def _rc_end(self) -> None:
-        try:
-            await self._send("app_rc_end")
-        finally:
-            self._rc_active = False
+    async def _control_write(self, command: str, params: Any = None, *, generation: int | None = None) -> Any:
+        motion = command in ("app_rc_start", "app_rc_move")
+
+        async def write():
+            if motion:
+                assert generation is not None
+                self._check_move(generation)
+            try:
+                reply = await self._send(command, params)
+                # V1 decodes a bare "ok" as {} and can also return ["ok"].
+                if reply not in ({}, ["ok"], "ok"):
+                    raise RuntimeError("Unexpected robot reply.")
+            except Exception as exc:
+                # Do not let queued moves continue after an uncertain write.
+                if not self._interrupt.is_set():
+                    self._interrupt_moves()
+                if command == "app_rc_end":
+                    self._end_failed = True
+                raise RuntimeError(f"{command} unconfirmed: {exc}") from exc
+            if command == "app_rc_start":
+                self._rc_active = True
+            elif command == "app_rc_end":
+                self._rc_active = self._end_failed = False
+            if not motion and generation == self.control_generation:
+                self._interrupt.clear()
+            return reply
+
+        # asyncio.wait leaves the write running on client cancellation. Keep
+        # the lock through its reply and state update, even on repeated cancel.
+        task = asyncio.create_task(write())
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                cancelled = True
+                if motion and generation == self.control_generation:
+                    self._interrupt_moves()
+        reply = task.result()
+        if cancelled:
+            raise asyncio.CancelledError
+        return reply
 
     async def stop(self) -> dict[str, Any]:
-        async with self._lock:
+        self._interrupt_moves()
+        generation = self.control_generation
+        # Join the same FIFO as dock and clean immediately. A cancelled caller
+        # must not withdraw a stop while another request still owns the lock.
+        cancelled = False
+        while True:
+            try:
+                await self._lock.acquire()
+                break
+            except asyncio.CancelledError:
+                cancelled = True
+        try:
             if self._rc_active:
-                await self._rc_end()
-                return {"stopped": "manual driving ended"}
-            return {"stopped": "paused", "robot_reply": await self._send("app_pause")}
+                await self._control_write("app_rc_end", generation=generation)
+                result = {"stopped": "manual driving ended"}
+            else:
+                reply = await self._control_write("app_pause", generation=generation)
+                result = {"stopped": "paused", "robot_reply": reply}
+            if cancelled:
+                raise asyncio.CancelledError
+            return result
+        finally:
+            self._lock.release()
 
     async def dock(self) -> dict[str, Any]:
         async with self._lock:

@@ -366,3 +366,77 @@ class CameraOff(unittest.IsolatedAsyncioTestCase):
             await self.viewer.stream(None)
         resp.write.assert_awaited_once()
         self.assertEqual(self.cam.open.await_count, 2)
+
+    async def test_shutdown_with_preview_and_move_write_in_flight(self):
+        await self.r.ensure_camera()
+        self.r._rc_active = True
+        entered, release, local_closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        trace = []
+
+        async def send(command, params):
+            self.assertTrue(self.r._lock.locked())
+            self.assertFalse(self.r._camera_lock.locked())
+            trace.append(command)
+            if command == "app_rc_move":
+                entered.set()
+                await release.wait()
+                trace.append("move reply")
+            return ["ok"]
+
+        async def close_local():
+            self.assertTrue(self.r._camera_lock.locked())
+            trace.append("local close")
+            local_closed.set()
+
+        async def stop_preview():
+            self.assertTrue(self.r._camera_lock.locked())
+            self.assertFalse(self.r._lock.locked())
+            self.assertFalse(self.r._rc_active)
+            trace.append("preview stop")
+
+        self.cam._pc.close.side_effect = close_local
+        self.cam._trait.stop_preview.side_effect = stop_preview
+        self.r.v1.command = NS(send=send)
+        move = asyncio.create_task(self.helper.dispatch("move", {"speed": 0.1}))
+        await asyncio.wait_for(entered.wait(), 1)
+        shutdown = asyncio.create_task(self.r.close())
+        try:
+            await asyncio.wait_for(local_closed.wait(), 1)
+            self.assertFalse(shutdown.done())
+            self.assertFalse(self.r._camera_lock.locked())
+            self.assertIsNone(self.cam.latest_jpeg())
+            self.cam._trait.stop_preview.assert_not_awaited()
+            with self.assertRaises(RuntimeError):
+                await self.r.ensure_camera(explicit=True)
+        finally:
+            release.set()
+        with self.assertRaises(robot.MoveInterrupted):
+            await asyncio.wait_for(move, 1)
+        await asyncio.wait_for(shutdown, 1)
+        self.assertEqual(trace, ["app_rc_move", "local close", "move reply", "app_rc_end", "preview stop"])
+        self.assertFalse(self.cam._started)
+        self.assertIsNone(config.read_camera_off(self.home))
+
+    async def test_shutdown_does_not_replay_failed_manual_exit_or_stop_unsafe_preview(self):
+        await self.r.ensure_camera()
+        self.r._rc_active = True
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def lost_reply(command, params):
+            entered.set()
+            await release.wait()
+            raise TimeoutError
+
+        self.r.v1.command = NS(send=AsyncMock(side_effect=lost_reply))
+        stop = asyncio.create_task(self.command("stop"))
+        await asyncio.wait_for(entered.wait(), 1)
+        shutdown = asyncio.create_task(self.r.close())
+        await asyncio.sleep(0)
+        release.set()
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            await asyncio.wait_for(stop, 1)
+        await asyncio.wait_for(shutdown, 1)
+        self.r.v1.command.send.assert_awaited_once_with("app_rc_end", None)
+        self.cam._trait.stop_preview.assert_not_awaited()
+        self.assertFalse(self.cam.is_open)
+        self.assertTrue(self.cam._started)

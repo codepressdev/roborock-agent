@@ -558,8 +558,7 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         self.r._room_target = Mock(return_value=(1, 2))
         target = asyncio.create_task(self.r.go_to(room="Test"))
         await asyncio.wait_for(waiting.wait(), 1)
-        with patch.object(robot, "asyncio", wraps=asyncio) as loop:
-            loop.sleep = AsyncMock()
+        with patch.object(self.r, "_manual_wait", AsyncMock()):
             await asyncio.wait_for(self.r.move(0.1), 1)
         await asyncio.wait_for(self.r.stop(), 1)
         resume.set()

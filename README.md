@@ -57,6 +57,10 @@ cloud [--url URL] [--token-stdin] | serve | service install|uninstall|status
 
 Manual driving is capped at 0.3 m/s, 90°/s and 3-second bursts.
 
+You can run `stop` from another terminal during a `move`. Once the helper receives it, it interrupts the startup or burst wait, cancels pending manual moves and requests an end to manual driving. Outside manual mode, `stop` pauses the robot. Interrupted moves return an error, even if motion already started.
+
+A write already in progress can delay `stop`. A connection failure or cloud rate limit can leave the stop unconfirmed. The helper reports the error and does not retry the write. After an unconfirmed manual command, the helper blocks further moves until a successful `stop`. Check the robot before driving again. A successful reply confirms the command only. There is no guaranteed physical stopping time or distance.
+
 ## Watch from anywhere (optional)
 
 `watch` is local to your machine. To watch from your phone or another network, the helper can stream to a web page you host, such as a private CodePress App ("Roborock Live"), whose backend implements a small handshake API (`/api/roborock_live/...`: `stream/offer`, `stream/answer`, `helper/poll`, `helper/answer`, `ingest`, `live`).
