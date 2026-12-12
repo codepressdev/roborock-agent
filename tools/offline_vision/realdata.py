@@ -403,11 +403,7 @@ def liquid_boxes(path, width, height, rel, notes):
     box around its R >= 128 pixels and, when it has 0 < R < 128 pixels, one
     ignore box around the whole component. A soft-only component is ignored.
     """
-    mask = cv.imdecode(
-        np.frombuffer(read_bytes(path, MAX_IMAGE), np.uint8), cv.IMREAD_UNCHANGED
-    )
-    if mask is None:
-        fail(f"{rel}: undecodable liquid mask")
+    mask = decode(read_bytes(path, MAX_IMAGE), cv.IMREAD_UNCHANGED, f"{rel} (liquid mask)")
     if mask.dtype != np.uint8:
         fail(f"{rel}: 8-bit mask required")
     if mask.shape[:2] != (height, width):
@@ -465,14 +461,70 @@ def clean_from(present):
 # ---------------------------------------------------------------- images
 
 
+MAX_PIXELS = int(os.environ["OPENCV_IO_MAX_IMAGE_PIXELS"])  # set by localio
+MAX_SIDE = int(os.environ["OPENCV_IO_MAX_IMAGE_WIDTH"])
+SOF = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+
+
+class Oversize(ValueError):
+    pass
+
+
+def header_size(data):
+    """(width, height) from a JPEG SOF or PNG IHDR header, without decoding."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    if data[:2] != b"\xff\xd8":
+        return None
+    i = 2
+    while i + 4 <= len(data):
+        if data[i] != 0xFF:
+            return None
+        marker = data[i + 1]
+        if marker == 0xFF:
+            i += 1
+            continue
+        if marker == 0x01 or 0xD0 <= marker <= 0xD8:
+            i += 2
+            continue
+        if marker in (0xD9, 0xDA):
+            return None
+        length = int.from_bytes(data[i + 2 : i + 4], "big")
+        if marker in SOF and i + 9 <= len(data):
+            h = int.from_bytes(data[i + 5 : i + 7], "big")
+            w = int.from_bytes(data[i + 7 : i + 9], "big")
+            return w, h
+        if length < 2:
+            return None
+        i += 2 + length
+    return None
+
+
+def decode(data, flags, name):
+    """Decode within localio's OpenCV caps; refuse cleanly, naming the file."""
+    size = header_size(data)
+    if size is None or 0 in size:
+        fail(f"undecodable image (no JPEG or PNG size header): {name}")
+    w, h = size
+    if w * h > MAX_PIXELS or max(w, h) > MAX_SIDE:
+        raise Oversize(f"image of {w}x{h} exceeds the decode cap: {name}")
+    try:
+        image = cv.imdecode(np.frombuffer(data, np.uint8), flags)
+    except cv.error:
+        image = None
+    if image is None:
+        fail(f"undecodable image: {name}")
+    return image
+
+
 def describe(path, rel_root, orientation):
     """SHA-256, size, native dimensions and a 32x20 thumbnail of one image file."""
     data = read_bytes(path, MAX_IMAGE)
     flags = cv.IMREAD_COLOR
     if orientation == "stored":
         flags |= cv.IMREAD_IGNORE_ORIENTATION
-    image = cv.imdecode(np.frombuffer(data, np.uint8), flags)
-    if image is None or image.ndim != 3:
+    image = decode(data, flags, path.relative_to(rel_root).as_posix())
+    if image.ndim != 3:
         fail(f"undecodable image: {path.relative_to(rel_root)}")
     h, w = image.shape[:2]
     return {
@@ -667,25 +719,64 @@ def parse_hd10k(data, options, notes):
         for frame, i in enumerate(members):
             rows[i]["frame"] = frame
             rows[i]["time_s"] = round((ns[i] - ns[members[0]]) / 1e9, 6)
-    # Train and tune take whole recording dates, so adjacent chunks and
-    # same-day sessions never straddle the split. Upstream test stays test.
-    units = sorted({dates[g] for g in by_pool["train"]}, key=natural)
-    tune_units = choose(units, options["seed"], options["tune_fraction"])
-    split_of = {}
-    for group, date in dates.items():
-        if group in by_pool["test"]:
-            split_of[group] = "test"
-        else:
-            split_of[group] = "tune" if date in tune_units else "train"
-    assignment = {
-        "unit": "recording date (train pool); upstream test stays test",
-        "tune_dates": sorted(tune_units, key=natural),
-        "train_dates": sorted(set(units) - set(tune_units), key=natural),
-        "test_dates": sorted({dates[g] for g in by_pool["test"]}, key=natural),
+    # Tune takes whole recordings, stratified per class, so per-class tune
+    # thresholds exist for both litter and liquid. Upstream test stays test.
+    carriers = {
+        c: sorted(
+            {r["group"] for r, pool in zip(rows, pools) if pool == "train" and r["present"][c] is True},
+            key=natural,
+        )
+        for c in REAL_CLASSES
+    }
+    tune = stratified(carriers, options["seed"], options["tune_fraction"])
+    split_of = {
+        group: "test" if group in by_pool["test"] else "tune" if group in tune else "train"
+        for group in dates
     }
     for row in rows:
         row["split"] = split_of[row["group"]]
+    assignment = {
+        "unit": "recording, stratified per class (train pool); upstream test stays test",
+        "tune_recordings": sorted(tune, key=natural),
+        "carriers": {c: len(g) for c, g in carriers.items()},
+        "tune_carriers": {c: len(set(g) & tune) for c, g in carriers.items()},
+        "tune_dates": sorted({dates[g] for g in tune}, key=natural),
+        "test_dates": sorted({dates[g] for g in by_pool["test"]}, key=natural),
+        "tune_note": TUNE_NOTE,
+    }
     return rows, thumbs, assignment
+
+
+TUNE_NOTE = (
+    "Train and tune share recording dates, and same-day recordings can share a "
+    "venue, so tune may be optimistic. Tune only chooses thresholds. The test "
+    "split is the separate upstream test recordings."
+)
+
+
+def stratified(carriers, seed, fraction):
+    """Seeded ~fraction of the recordings carrying each class, at least one when two or more do."""
+    tune = set()
+    for k, (cls, pool) in enumerate(carriers.items()):
+        if len(pool) < 2 or fraction <= 0:
+            continue
+        target = min(len(pool) - 1, max(1, round(fraction * len(pool))))
+        need = target - len(tune & set(pool))
+        order = [g for g in pool if g not in tune]
+        random.Random(seed * 1009 + k).shuffle(order)
+        tune |= set(order[: max(0, need)])
+    return tune
+
+
+def check_tune(rows, classes):
+    """Tune must hold an object of every class that train holds."""
+    have = {
+        split: {o["class"] for r in rows if r["split"] == split for o in r["objects"]}
+        for split in ("train", "tune")
+    }
+    missing = sorted(have["train"] - have["tune"], key=classes.index)
+    if missing:
+        fail(f"tune has no {', '.join(missing)} object; per-class thresholds impossible")
 
 
 def choose(units, seed, fraction, exclude=()):
@@ -819,13 +910,15 @@ def parse_taco(data, options, notes):
             continue
         # TACO annotations follow the EXIF-rotated image, as its own loader
         # does. The recorded width and height decide when they disagree.
+        # Oversize images are skipped by header, never decoded. Any other
+        # decode failure refuses the build, naming the file.
         try:
             info, thumb = describe(path, data, "exif")
             if (info["width"], info["height"]) != (img["width"], img["height"]):
                 info, thumb = describe(path, data, "stored")
                 notes["orientation_stored"] += 1
-        except ValueError:
-            notes["undecodable_images"] += 1
+        except Oversize:
+            notes["oversize_skipped"] += 1
             continue
         w, h = info["width"], info["height"]
         if (w, h) != (img["width"], img["height"]):
@@ -1038,7 +1131,7 @@ def build(
     allow_unlicensed=(),
     taco_all=False,
     seed=0,
-    tune_fraction=0.2,
+    tune_fraction=0.15,
     test_fraction=0.2,
     taco_scene="all",
 ):
@@ -1079,6 +1172,8 @@ def build(
                 f"{screen_info['hits'][0]}; see screen.json. Build left INCOMPLETE."
             )
         check_rows(rows, REAL_CLASSES)
+        if options["tune_fraction"] > 0:
+            check_tune(rows, REAL_CLASSES)
         manifest = {
             "version": VERSION,
             "source": source.id,
@@ -1200,10 +1295,9 @@ def image(row):
     flags = cv.IMREAD_COLOR
     if row["orientation"] == "stored":
         flags |= cv.IMREAD_IGNORE_ORIENTATION
-    pixels = cv.imdecode(np.frombuffer(data, np.uint8), flags)
+    pixels = decode(data, flags, row["id"])
     if (
-        pixels is None
-        or pixels.dtype != np.uint8
+        pixels.dtype != np.uint8
         or pixels.shape != (row["height"], row["width"], 3)
     ):
         fail(f"decoded image differs from its row: {row['id']}")
@@ -1247,7 +1341,7 @@ def main(argv=None):
         help="keep only TACO images tagged 'Indoor, Man-made'",
     )
     b.add_argument("--seed", type=int, default=0)
-    b.add_argument("--tune-fraction", type=float, default=0.2)
+    b.add_argument("--tune-fraction", type=float, default=0.15)
     b.add_argument("--test-fraction", type=float, default=0.2)
     k = sub.add_parser("pack", help="map the fictional pack to the manifest schema")
     k.add_argument("--pack", required=True)
@@ -1274,7 +1368,7 @@ def main(argv=None):
             )
         else:
             pack(a.pack, a.sha256, a.out)
-    except (ValueError, OSError, zipfile.BadZipFile) as e:
+    except (ValueError, OSError, zipfile.BadZipFile, cv.error) as e:
         print(f"refused: {e}", file=sys.stderr)
         return 1
     return 0

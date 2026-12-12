@@ -45,17 +45,21 @@ TACO: Pedro F. Proença and Pedro Simões. *TACO: Trash Annotations in Context f
   - HD10K test sequences are labelled frame by frame. An empty box file and an all-black mask mean both classes are absent, so the frame is clean. A missing label file also counts as absent, and the count is recorded in `notes`.
   - TACO has no clean or negative frames, so no TACO class is ever `false` and no TACO row is ever clean. `liquid_stain` is always `"unknown"`. An image with annotations has `litter: true`, so its `clean` is `false`. An image without annotations has `litter: "unknown"`.
 - **`clean`** is `true` only when every class is `false`, `false` when any class is `true`, and otherwise `"unknown"`.
-- **Bad labels stop the build** rather than being guessed. This covers malformed or out-of-range YOLO lines, nonzero G or B in a mask, a nonzero single-channel mask, RGBA or 16-bit masks, masks whose size differs from the image, label names that match no image, and filenames outside the `<recording>_<chunk>-<ns>_keyframe` pattern. A box that overshoots the image slightly is clipped. A box that is empty after clipping is refused.
+- **Image size cap.** Every image's size is read from its JPEG SOF or PNG IHDR header before decoding. `localio.py`'s OpenCV cap (16,777,216 pixels, 8,192 per side) is not raised. A TACO image over the cap (20 of them are 24 MP, 9 of those licensed) is skipped, never decoded, and counted in `notes.oversize_skipped`. An HD10K frame over the cap stops the build.
+- **Bad labels stop the build** rather than being guessed. This covers malformed or out-of-range YOLO lines, nonzero G or B in a mask, a nonzero single-channel mask, RGBA or 16-bit masks, masks whose size differs from the image, label names that match no image, filenames outside the `<recording>_<chunk>-<ns>_keyframe` pattern, and any image or mask that fails to decode, which is refused naming the file. A box that overshoots the image slightly is clipped. A box that is empty after clipping is refused.
 
 ## Splits and the duplicate screen
 
 - **HD10K.**
-  - The group is the recording, which is the timestamp before `_<chunk>` in the filename. The upstream train recordings are split into train and tune by whole recording **date**, so adjacent chunks and same-day sessions never straddle the split.
-  - The default is a seeded 20% of dates (`--seed 0`, `--tune-fraction 0.2`). The chosen dates are recorded under `splits`.
+  - The group is the recording, which is the timestamp before `_<chunk>` in the filename. Every frame of a recording stays in one split.
+  - Tune takes whole upstream train recordings, **stratified per class**. For each class, a seeded ~15% of the recordings carrying it go to tune (`--seed 0`, `--tune-fraction 0.15`), at least one whenever two or more carry it. This gives tune both litter and liquid objects. HD10K has only two liquid dates, so a date-level split would leave tune with no liquid or halve the liquid training data.
+  - The build fails if tune lacks an object of any class that train has.
+  - `splits` records `tune_recordings`, the carrier counts per class, the tune dates and the test dates.
+  - **Tune note** (also in `splits.tune_note`): train and tune share recording dates, and same-day recordings can share a venue, so tune may be optimistic. Tune only chooses thresholds. The test split is the separate upstream test recordings.
   - The upstream test recordings stay test. A recording that appears in both upstream train and test fails the build.
   - Test sequences are `recording_chunk` bags ordered by the 19-digit capture time in the filename. `time_s` is measured from the first frame of the bag, at about 2 Hz.
   - The test recordings (2022-1-17 and 2022-2-17) are one day from a train liquid date (2022-1-18), so the same venue is possible. The thumbnail screen is the guard.
-- **TACO.** Only the top-level `TACO/data/annotations.json` is read. The per-batch files are subsets and are not extracted. `file_name` is like `batch_1/000006.jpg`, and the group is the batch folder. Seeded whole batches go to test (`--test-fraction 0.2`) and tune (`--tune-fraction 0.2`), and the rest go to train.
+- **TACO.** Only the top-level `TACO/data/annotations.json` is read. The per-batch files are subsets and are not extracted. `file_name` is like `batch_1/000006.jpg`, and the group is the batch folder. Seeded whole batches go to test (`--test-fraction 0.2`) and tune (`--tune-fraction 0.15`), and the rest go to train.
   - Each row records its scene tags in `scene_tags`, taken from `scene_annotations` and `scene_categories` (Clean, "Indoor, Man-made", Pavement, "Sand, Dirt, Pebbles", Trash, Vegetation, Water). An undefined scene id, such as the 7 some real entries use, becomes `"unknown"` and is counted in `notes.scene_undefined_ids`.
   - `--taco-scene indoor` keeps only images tagged "Indoor, Man-made" (about 112 of the licensed images). The default, `all`, keeps every licensed image.
 - **Pack.** Rows keep their reviewed train, tune and test split. The group is the sheet.
@@ -113,9 +117,9 @@ python -m unittest test_realdata
 | `classes` | `["litter", "liquid_stain"]`, or `["loose", "mark"]` for a pack |
 | `archive` | `sha256`, `bytes`, `extracted` count and `skipped` counts by reason or extension. Packs have `pack.sha256` instead. |
 | `options` | `seed`, `tune_fraction`, `test_fraction`, `taco_all`, `taco_scene`, `allow_unlicensed` |
-| `splits` | The recorded assignment: dates for HD10K, batches for TACO |
+| `splits` | The recorded assignment: tune recordings, per-class carrier counts, dates and `tune_note` for HD10K; batches for TACO |
 | `screen` | Rule, `pairs_checked`, `hit_count` (always 0 in a complete manifest) |
-| `notes` | Counts such as `orphan_labels`, `test_frames_missing_a_label_file`, `scene_undefined_ids`, `scene_filter_dropped`, `orientation_stored`, `size_mismatch`, `undecodable_images` and TACO `licenses.kept` / `licenses.dropped` by license name |
+| `notes` | Counts such as `orphan_labels`, `test_frames_missing_a_label_file`, `gray_empty_masks`, `soft_edge_masks`, `scene_undefined_ids`, `scene_filter_dropped`, `oversize_skipped`, `orientation_stored`, `size_mismatch`, `missing_images` and TACO `licenses.kept` / `licenses.dropped` by license name |
 | `counts` | For each split: images, groups, sequences, `clean` and `present` tallies, and object counts with 640-scale bins per class |
 | `environment` | OpenCV, NumPy and Python versions, and SHA-256 of each source file |
 | `rows` | One entry per image, below |

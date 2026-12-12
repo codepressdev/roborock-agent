@@ -32,6 +32,14 @@ def jpeg(seed):
     return cv.imencode(".jpg", picture(seed), [cv.IMWRITE_JPEG_QUALITY, 95])[1].tobytes()
 
 
+def big_jpeg():
+    """A real small JPEG whose SOF header claims 6000x4000 (24 MP)."""
+    data = bytearray(jpeg(1))
+    i = data.index(b"\xff\xc0")
+    data[i + 5 : i + 9] = (4000).to_bytes(2, "big") + (6000).to_bytes(2, "big")
+    return bytes(data)
+
+
 def png(image):
     return cv.imencode(".png", image)[1].tobytes()
 
@@ -57,6 +65,7 @@ TRAIN_SOLID = [  # (recording, chunk, labels or None)
 TRAIN_LIQUID = [
     ("2022-1-18-10-0-0", 1, [(10, 10, 20, 20), (60, 50, 90, 70)]),
     ("2022-1-18-12-0-0", 2, None),
+    ("2021-9-15-10-0-0", 1, [(40, 40, 50, 50)]),
 ]
 TEST = [  # out of filename order on purpose: frame order follows ns
     ("2022-1-17-21-54-47", 12, 2, "0 0.5 0.5 0.2 0.2\n", []),
@@ -161,6 +170,7 @@ def coco_members():
             {"image_id": 1, "background_ids": [2]},
             {"image_id": 3, "background_ids": [7]},
             {"image_id": 5, "background_ids": [1, 5]},
+            {"image_id": 7, "background_ids": [1]},
         ],
     }
     # A COCO-style integer license id resolves through `licenses`.
@@ -503,16 +513,39 @@ class HD10K(Temp):
                     self.assertEqual(owners.setdefault((key, r[key]), r["split"]), r["split"])
         splits = self.manifest["splits"]
         self.assertEqual(splits["test_dates"], ["2022-1-17", "2022-2-17"])
-        self.assertEqual(len(splits["tune_dates"]), 1)
-        dates = set(splits["tune_dates"]) | set(splits["train_dates"])
-        self.assertEqual(dates, {"2021-8-31", "2021-9-1", "2021-9-2", "2022-1-18"})
-        # Both 2021-8-31 recordings share a date, so they share a split.
-        same_day = {r["split"] for r in self.rows if r["group"].startswith("hd10k:2021-8-31")}
-        self.assertEqual(len(same_day), 1)
+        self.assertEqual(splits["carriers"], {"litter": 2, "liquid_stain": 2})
+        self.assertEqual(splits["tune_carriers"], {"litter": 1, "liquid_stain": 1})
+        self.assertEqual(len(splits["tune_recordings"]), 2)
+        self.assertIn("optimistic", splits["tune_note"])
+        tune = {r["group"] for r in self.rows if r["split"] == "tune"}
+        self.assertEqual(tune, set(splits["tune_recordings"]))
+        # Tune and train each hold objects of both classes.
+        for split in ("train", "tune"):
+            classes = {o["class"] for r in self.rows if r["split"] == split for o in r["objects"]}
+            self.assertEqual(classes, {"litter", "liquid_stain"}, split)
         self.assertEqual({r["split"] for r in self.rows}, {"train", "tune", "test"})
         self.assertEqual(self.manifest["options"]["seed"], 0)
+        self.assertEqual(self.manifest["options"]["tune_fraction"], 0.15)
         self.assertEqual(self.manifest["screen"]["hit_count"], 0)
         self.assertGreater(self.manifest["screen"]["pairs_checked"], 0)
+
+    def test_tune_missing_a_train_class_fails(self):
+        def obj(cls):
+            return {"class": cls}
+
+        rows = [
+            {"split": "train", "objects": [obj("litter"), obj("liquid_stain")]},
+            {"split": "tune", "objects": [obj("litter")]},
+        ]
+        with self.assertRaisesRegex(ValueError, "tune has no liquid_stain"):
+            realdata.check_tune(rows, realdata.REAL_CLASSES)
+        rows[1]["objects"].append(obj("liquid_stain"))
+        realdata.check_tune(rows, realdata.REAL_CLASSES)
+        litter_only = lambda carriers, seed, fraction: {"hd10k:2021-8-31-10-0-0"}
+        with patch.object(realdata, "stratified", litter_only), patch("sys.stdout", io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "tune has no liquid_stain"):
+                self.build_hd10k(out="no-liquid-tune")
+        self.assertTrue((self.outer / "no-liquid-tune" / "INCOMPLETE").exists())
 
     def test_split_is_seeded_and_reproducible(self):
         with patch("sys.stdout", io.StringIO()):
@@ -524,7 +557,7 @@ class HD10K(Temp):
 
     def test_junk_is_skipped_and_counted(self):
         skipped = self.manifest["archive"]["skipped"]
-        self.assertEqual(skipped["appledouble"], 4)
+        self.assertEqual(skipped["appledouble"], 6)
         self.assertEqual(skipped[".yaml"], 1)
         self.assertFalse(any("._" in r["path"] for r in self.rows))
 
@@ -652,8 +685,8 @@ class Masks(Temp):
 
 
 class TACO(Temp):
-    def run_taco(self, out, **kw):
-        path, pin = self.archive(coco_members())
+    def run_taco(self, out, members=None, **kw):
+        path, pin = self.archive(members or coco_members())
         unpinned = registry.SOURCES["taco"]._replace(sha256="")
         with patch.dict(registry.SOURCES, {"taco": unpinned}), patch("sys.stdout", io.StringIO()):
             root, key = realdata.build("taco", path, pin, self.outer / out, **kw)
@@ -727,9 +760,50 @@ class TACO(Temp):
         self.assertEqual(tags["000006"], [])
         self.assertEqual(manifest["notes"]["scene_undefined_ids"], 1)
         indoor, manifest = self.run_taco("indoor", taco_scene="indoor")
-        self.assertEqual(sorted(Path(r["path"]).stem for r in indoor), ["000001", "000005"])
-        self.assertEqual(manifest["notes"]["scene_filter_dropped"], 5)
+        self.assertEqual(
+            sorted(Path(r["path"]).stem for r in indoor), ["000001", "000005", "000007"]
+        )
+        self.assertEqual(manifest["notes"]["scene_filter_dropped"], 4)
         self.assertEqual(manifest["options"]["taco_scene"], "indoor")
+
+
+class Decode(Temp):
+    def test_header_size_without_decoding(self):
+        self.assertEqual(realdata.header_size(jpeg(1)), (W, H))
+        self.assertEqual(realdata.header_size(png(picture(1))), (W, H))
+        self.assertEqual(realdata.header_size(big_jpeg()), (6000, 4000))
+        self.assertIsNone(realdata.header_size(b"\xff\xd8garbage\xff\xd9"))
+
+    def test_oversize_taco_image_is_skipped_and_counted(self):
+        members = coco_members()
+        members["TACO/data/batch_5/000008.jpg"] = big_jpeg()
+        with patch.object(realdata.cv, "imdecode", wraps=realdata.cv.imdecode) as spy:
+            rows, manifest = TACO.run_taco(self, "big", members)
+        self.assertEqual(manifest["notes"]["oversize_skipped"], 1)
+        self.assertEqual(len(rows), 6)
+        self.assertFalse(any(r["path"].endswith("000008.jpg") for r in rows))
+        self.assertTrue(all(len(c.args[0]) != len(big_jpeg()) for c in spy.call_args_list))
+
+    def test_undecodable_image_is_refused_naming_the_file(self):
+        members = coco_members()
+        members["TACO/data/batch_2/000003.jpg"] = b"\xff\xd8garbage\xff\xd9"
+        path, pin = self.archive(members)
+        unpinned = registry.SOURCES["taco"]._replace(sha256="")
+        argv = ["build", "--source", "taco", "--archive", str(path), "--sha256", pin]
+        with patch.dict(registry.SOURCES, {"taco": unpinned}), patch(
+            "sys.stderr", io.StringIO()
+        ) as err:
+            code = realdata.main(argv + ["--out", str(self.outer / "bad")])
+        self.assertEqual(code, 1)
+        self.assertIn("refused: undecodable image", err.getvalue())
+        self.assertIn("batch_2/000003.jpg", err.getvalue())
+
+    def test_oversize_hd10k_frame_is_refused(self):
+        members = hd10k_members()
+        key = next(k for k in members if "/test/images/" in k)
+        members[key] = big_jpeg()
+        with self.assertRaisesRegex(ValueError, "exceeds the decode cap"):
+            self.build_hd10k(members, out="big")
 
 
 class Pack(Temp):
