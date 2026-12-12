@@ -85,8 +85,10 @@ CAVEATS = {
         ),
         "Hits are centre-in-box because the real manifest carries no mask pixels.",
         (
-            "Calls centred in an ignore box around a soft liquid mask edge are"
-            " don't-care for every class: neither a hit nor a false alert."
+            "Calls centred in an ignore box around a soft liquid mask edge, and on"
+            " no labelled object, are don't-care for every class: neither a hit"
+            " nor a false alert. A labelled liquid core inside a soft ring still"
+            " scores."
         ),
         (
             "Returns and track leads use only sequences where that class is"
@@ -213,10 +215,15 @@ class Frame:
     time: float | None = None
 
     def ignored(self, row):
+        """Don't-care: centred in an ignore region and on no labelled object.
+
+        A soft liquid ring's ignore box can enclose its liquid core, so a
+        labelled object takes precedence over the ignore box.
+        """
         xy = center(row[2])
         return any(
             (r.cls is None or r.cls == row[0]) and r.contains(xy) for r in self.ignore
-        )
+        ) and not any(o.contains(xy) for o in self.objects)
 
     def truth(self):
         present = sorted({o.cls for o in self.objects})

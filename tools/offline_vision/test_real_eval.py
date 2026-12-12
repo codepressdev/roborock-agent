@@ -1,5 +1,6 @@
 """Synthetic known-answer sequences only. No real data, weights or network."""
 
+import hashlib
 import io
 import json
 import tempfile
@@ -14,10 +15,13 @@ import fresh_pack
 import generate_family
 import hazards
 import real_eval
+import realdata
+import realdata_sources as registry
 import review_packet as audit
 import target_compare
 import test_family
 import test_guidance as fake
+import test_realdata as synth
 import train_family
 from debris_model import Model
 from localio import np, run_dir
@@ -324,6 +328,24 @@ class KnownAnswers(unittest.TestCase):
         # The dropped litter call leaves a known litter negative.
         self.assertEqual((litter["fp"], litter["tn"]), (0, 1))
         self.assertEqual(card["liquid"]["unsafe"], 0)
+        # A soft ring's ignore box encloses its liquid core: the core still
+        # scores, and a non-hold call on the core is still unsafe.
+        ring = Data()
+        ring.add(
+            [obj("liquid_stain", L)],
+            [
+                ("liquid_stain", 0.9, [55, 55, 85, 85]),
+                ("litter", 0.9, [60, 60, 80, 80]),
+                ("liquid_stain", 0.5, [42, 42, 50, 50]),
+            ],
+            group="g",
+        )
+        ring.rows[0]["ignore"] = [{"class": "liquid_stain", "box": [40, 40, 100, 100]}]
+        card = score(ring)[0]["stub"]
+        self.assertEqual(card["ignored_calls"], 1)
+        liquid = card["classes"]["liquid_stain"]
+        self.assertEqual((liquid["tp"], liquid["fp"], liquid["fn"]), (1, 0, 0))
+        self.assertEqual(card["liquid"]["unsafe"], 1)
         d.rows[0]["ignore"] = [{"class": "crumb", "box": soft}]
         with self.assertRaises(ValueError):
             score(d)
@@ -518,6 +540,145 @@ class Freeze(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 real_eval.check_public(bad)
+
+
+class ByPixels:
+    """A predictor scripted per decoded image, for manifests built by realdata."""
+
+    def __init__(self, script):
+        self.script = script
+
+    def predict(self, bgr):
+        return self.script.get(hashlib.sha256(bgr.tobytes()).hexdigest(), [])
+
+
+class RealManifest(unittest.TestCase):
+    """The merged realdata module builds the manifest from synthetic archives."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        (self.root / "runs").mkdir()
+
+    def build(self, source, members, **kw):
+        path = self.root / f"{source}.zip"
+        pin = synth.write_zip(path, members)
+        unpinned = registry.SOURCES[source]._replace(sha256="")
+        with (
+            patch.dict(registry.SOURCES, {source: unpinned}),
+            patch("sys.stdout", io.StringIO()),
+        ):
+            return realdata.build(source, path, pin, self.root / source, **kw)
+
+    def evaluate(self, manifest, pin, calls, name, split="test"):
+        rows = [r for r in realdata.load(manifest, pin) if r["split"] == split]
+        script = {}
+        for row in rows:
+            key = hashlib.sha256(realdata.image(row).tobytes()).hexdigest()
+            script[key] = calls(row)
+        detector = ModuleType("onnx_detector")
+        detector.load = lambda run, given: ByPixels(script)
+        args = SimpleNamespace(
+            command="real",
+            out=self.root / "runs" / name,
+            manifest=manifest,
+            pin_manifest=pin,
+            split=split,
+            fixed15=False,
+            model=None,
+            pin=None,
+            fit=None,
+            fit_pin=None,
+            finetuned=[["yolo_real", "run", "model-pin"]],
+            zero_shot=None,
+        )
+        with patch.dict("sys.modules", {"onnx_detector": detector}):
+            real_eval.run(args)
+        result = audit.read(args.out / "aggregate.json", 8 * 1024**2)
+        return rows, result["cards"]["yolo_real"]
+
+    def test_hd10k_soft_edges_and_sequences(self):
+        members = synth.hd10k_members()
+        rec, chunk = synth.TEST[0][:2]
+        stems = [synth.name(rec, chunk, synth.NS + 500_000_000 * k) for k in range(3)]
+        mask = np.zeros((synth.H, synth.W, 3), np.uint8)
+        mask[28:47, 28:42, 2] = 60  # soft ring
+        mask[30:45, 30:40, 2] = 255  # liquid core
+        members[f"{synth.TOP}test/liquid_dirts_masks/scene_1/{stems[1]}.png"] = (
+            synth.png(mask)
+        )
+        other = synth.name("2022-2-17-9-0-0", 1, synth.NS)
+        soft = np.zeros((synth.H, synth.W, 3), np.uint8)
+        soft[70:75, 70:75, 2] = 100  # soft-only liquid
+        members[f"{synth.TOP}test/liquid_dirts_masks/scene_2/{other}.png"] = synth.png(
+            soft
+        )
+        manifest, pin = self.build("hd10k", members, allow_unlicensed=["hd10k"])
+
+        def calls(row):
+            stem = Path(row["path"]).stem
+            if stem == stems[1]:
+                return [
+                    ("liquid_stain", 0.8, [32, 33, 38, 43]),  # on the core
+                    ("litter", 0.6, [28, 28, 30, 30]),  # soft ring only
+                ]
+            if stem == stems[2]:
+                return [("litter", 0.9, row["objects"][0]["box"])]
+            if stem == other:
+                return [("litter", 0.7, [100, 10, 110, 20])]
+            return []
+
+        rows, card = self.evaluate(manifest, pin, calls, "hd10k")
+        by_stem = {Path(r["path"]).stem: r for r in rows}
+        self.assertEqual(
+            by_stem[stems[1]]["ignore"][0]["box"], [28.0, 28.0, 42.0, 47.0]
+        )
+        self.assertEqual(by_stem[other]["present"]["liquid_stain"], "unknown")
+        self.assertTrue(all(r["scene_tags"] == [] for r in rows))
+        self.assertEqual(card["frames"], 4)
+        self.assertEqual(card["sequences"], 2)
+        self.assertEqual(card["ignored_calls"], 1)
+        self.assertEqual(
+            card["confusion"],
+            {
+                "clean": {"clean": 1},
+                "liquid": {"abstain": 1},
+                "litter": {"litter": 1},
+                "unknown": {"litter": 1},
+            },
+        )
+        self.assertEqual((card["clean"]["frames"], card["clean"]["alerts"]), (1, 0))
+        litter = card["classes"]["litter"]
+        self.assertEqual((litter["tp"], litter["fp"], litter["fn"]), (1, 1, 0))
+        self.assertEqual(litter["returns"]["sequences"], 2)
+        liquid = card["classes"]["liquid_stain"]
+        self.assertEqual((liquid["tp"], liquid["fp"], liquid["unknown"]), (1, 0, 1))
+        self.assertEqual(
+            (liquid["returns"]["sequences"], liquid["returns"]["sequences_skipped"]),
+            (1, 1),
+        )
+        self.assertEqual(card["liquid"]["unsafe"], 0)
+        self.assertEqual(set(card["sources"]), {"hd10k"})
+
+    def test_taco_rows_are_never_negatives(self):
+        manifest, pin = self.build("taco", synth.coco_members(), test_fraction=0.5)
+        rows = [r for r in realdata.load(manifest, pin) if r["split"] == "test"]
+        self.assertTrue(rows)
+        stray = [("litter", 0.9, [100, 70, 110, 80])]
+        _, card = self.evaluate(manifest, pin, lambda row: stray, "taco")
+        self.assertEqual(card["frames"], len(rows))
+        self.assertEqual(card["clean"]["frames"], 0)
+        litter = card["classes"]["litter"]
+        # Annotated images are labelled, so a call off every box is a false
+        # positive there; unannotated images are unknown and give nothing.
+        annotated = sum(r["present"]["litter"] is True for r in rows)
+        self.assertTrue(annotated)
+        self.assertEqual((litter["tn"], litter["fp"]), (0, annotated))
+        self.assertEqual(litter["unknown"], len(rows) - annotated)
+        self.assertEqual(card["classes"]["liquid_stain"]["unknown"], len(rows))
+        self.assertIsNone(card["classes"]["litter"]["returns"])
+        self.assertEqual(card["sequences"], 0)
 
 
 class Pack(unittest.TestCase):
