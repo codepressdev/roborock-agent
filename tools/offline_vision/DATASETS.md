@@ -52,9 +52,10 @@ TACO: Pedro F. Proença and Pedro Simões. *TACO: Trash Annotations in Context f
 
 - **HD10K.**
   - The group is the recording, which is the timestamp before `_<chunk>` in the filename. Every frame of a recording stays in one split.
-  - Tune takes whole upstream train recordings, **stratified per class**. For each class, a seeded ~15% of the recordings carrying it go to tune (`--seed 0`, `--tune-fraction 0.15`), at least one whenever two or more carry it. This gives tune both litter and liquid objects. HD10K has only two liquid dates, so a date-level split would leave tune with no liquid or halve the liquid training data.
-  - The build fails if tune lacks an object of any class that train has.
-  - `splits` records `tune_recordings`, the carrier counts per class, the tune dates and the test dates.
+  - Tune takes whole upstream train recordings, **stratified per class by object share**. For each class, the build chooses the set of carrier recordings whose share of that class's train-pool objects is closest to `--tune-fraction` (default 0.15, `--seed 0`). Classes with fewer carriers choose first, and recordings already chosen count toward later classes. Up to 14 free carriers are searched exhaustively and more are chosen greedily, largest first. A seeded order breaks ties.
+  - HD10K has only two liquid carrier recordings, one large (2022-1-18) and one small (2021-9-15, about 13% of liquid objects). Matching the object share sends the small one to tune. Counting recordings could send the large one and starve the fit.
+  - The build fails if any class keeps less than 60% of its train-pool objects in train, or has none in tune. It also fails if tune lacks an object of any class that train has.
+  - `splits` records `tune_recordings`, the carrier counts per class, each class's achieved `tune_share` of train-pool objects, the tune dates and the test dates.
   - **Tune note** (also in `splits.tune_note`): train and tune share recording dates, and same-day recordings can share a venue, so tune may be optimistic. Tune only chooses thresholds. The test split is the separate upstream test recordings.
   - The upstream test recordings stay test. A recording that appears in both upstream train and test fails the build.
   - Test sequences are `recording_chunk` bags ordered by the 19-digit capture time in the filename. `time_s` is measured from the first frame of the bag, at about 2 Hz.
@@ -117,7 +118,7 @@ python -m unittest test_realdata
 | `classes` | `["litter", "liquid_stain"]`, or `["loose", "mark"]` for a pack |
 | `archive` | `sha256`, `bytes`, `extracted` count and `skipped` counts by reason or extension. Packs have `pack.sha256` instead. |
 | `options` | `seed`, `tune_fraction`, `test_fraction`, `taco_all`, `taco_scene`, `allow_unlicensed` |
-| `splits` | The recorded assignment: tune recordings, per-class carrier counts, dates and `tune_note` for HD10K; batches for TACO |
+| `splits` | The recorded assignment: tune recordings, per-class carrier counts, per-class `tune_share`, dates and `tune_note` for HD10K; batches for TACO |
 | `screen` | Rule, `pairs_checked`, `hit_count` (always 0 in a complete manifest) |
 | `notes` | Counts such as `orphan_labels`, `test_frames_missing_a_label_file`, `gray_empty_masks`, `soft_edge_masks`, `scene_undefined_ids`, `scene_filter_dropped`, `oversize_skipped`, `orientation_stored`, `size_mismatch`, `missing_images` and TACO `licenses.kept` / `licenses.dropped` by license name |
 | `counts` | For each split: images, groups, sequences, `clean` and `present` tallies, and object counts with 640-scale bins per class |

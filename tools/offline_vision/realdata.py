@@ -721,14 +721,15 @@ def parse_hd10k(data, options, notes):
             rows[i]["time_s"] = round((ns[i] - ns[members[0]]) / 1e9, 6)
     # Tune takes whole recordings, stratified per class, so per-class tune
     # thresholds exist for both litter and liquid. Upstream test stays test.
-    carriers = {
-        c: sorted(
-            {r["group"] for r, pool in zip(rows, pools) if pool == "train" and r["present"][c] is True},
-            key=natural,
-        )
-        for c in REAL_CLASSES
-    }
-    tune = stratified(carriers, options["seed"], options["tune_fraction"])
+    counts = {c: Counter() for c in REAL_CLASSES}
+    for row, pool in zip(rows, pools):
+        if pool == "train":
+            for o in row["objects"]:
+                counts[o["class"]][row["group"]] += 1
+    tune = stratified(counts, options["seed"], options["tune_fraction"])
+    shares = tune_shares(counts, tune)
+    if options["tune_fraction"] > 0:
+        check_shares(shares)
     split_of = {
         group: "test" if group in by_pool["test"] else "tune" if group in tune else "train"
         for group in dates
@@ -736,10 +737,11 @@ def parse_hd10k(data, options, notes):
     for row in rows:
         row["split"] = split_of[row["group"]]
     assignment = {
-        "unit": "recording, stratified per class (train pool); upstream test stays test",
+        "unit": "recording, stratified per class by object share (train pool); upstream test stays test",
         "tune_recordings": sorted(tune, key=natural),
-        "carriers": {c: len(g) for c, g in carriers.items()},
-        "tune_carriers": {c: len(set(g) & tune) for c, g in carriers.items()},
+        "carriers": {c: len(n) for c, n in counts.items()},
+        "tune_carriers": {c: len(set(n) & tune) for c, n in counts.items()},
+        "tune_share": shares,
         "tune_dates": sorted({dates[g] for g in tune}, key=natural),
         "test_dates": sorted({dates[g] for g in by_pool["test"]}, key=natural),
         "tune_note": TUNE_NOTE,
@@ -754,18 +756,80 @@ TUNE_NOTE = (
 )
 
 
-def stratified(carriers, seed, fraction):
-    """Seeded ~fraction of the recordings carrying each class, at least one when two or more do."""
+MIN_TRAIN_SHARE = 0.6
+EXHAUSTIVE = 14
+
+
+def stratified(counts, seed, fraction):
+    """Whole recordings whose share of each class's train-pool objects is closest to `fraction`.
+
+    Classes with the fewest carrier recordings choose first; recordings already
+    chosen for another class count toward the share. Small carrier sets are
+    searched exhaustively, larger ones greedily, and equal distances break by
+    a seeded order. Each class keeps at least one carrier in train.
+    """
     tune = set()
-    for k, (cls, pool) in enumerate(carriers.items()):
-        if len(pool) < 2 or fraction <= 0:
+    if fraction <= 0:
+        return tune
+    order = sorted(counts, key=lambda c: (len(counts[c]), REAL_CLASSES.index(c)))
+    for k, cls in enumerate(order):
+        per = counts[cls]
+        if len(per) < 2:
             continue
-        target = min(len(pool) - 1, max(1, round(fraction * len(pool))))
-        need = target - len(tune & set(pool))
-        order = [g for g in pool if g not in tune]
-        random.Random(seed * 1009 + k).shuffle(order)
-        tune |= set(order[: max(0, need)])
+        total = sum(per.values())
+        target = fraction * total
+        forced = sum(n for g, n in per.items() if g in tune)
+        free = sorted((g for g in per if g not in tune), key=natural)
+        rng = random.Random(seed * 1009 + k)
+        rng.shuffle(free)
+
+        def distance(chosen):
+            return abs(forced + sum(per[g] for g in chosen) - target)
+
+        def allowed(chosen):
+            n = forced + sum(per[g] for g in chosen)
+            return 0 < n < total
+
+        if len(free) <= EXHAUSTIVE:
+            masks = list(range(1 << len(free)))
+            rng.shuffle(masks)
+            best = None
+            for mask in masks:
+                chosen = [g for i, g in enumerate(free) if mask >> i & 1]
+                if allowed(chosen) and (best is None or distance(chosen) < distance(best)):
+                    best = chosen
+        else:
+            best = []
+            for g in sorted(free, key=lambda g: -per[g]):  # stable: seeded among equals
+                if distance(best + [g]) < distance(best) and allowed(best + [g]):
+                    best.append(g)
+            if not allowed(best):
+                best = [min(free, key=lambda g: (distance([g]) if allowed([g]) else math.inf))]
+        tune |= set(best or ())
     return tune
+
+
+def tune_shares(counts, tune):
+    return {
+        c: round(sum(n for g, n in per.items() if g in tune) / sum(per.values()), 4)
+        if per
+        else None
+        for c, per in counts.items()
+    }
+
+
+def check_shares(shares):
+    """Each class keeps >= 60% of its train-pool objects in train and has some in tune."""
+    for cls, share in shares.items():
+        if share is None:
+            continue
+        if share == 0:
+            fail(f"tune has no {cls} object; per-class thresholds impossible")
+        if 1 - share < MIN_TRAIN_SHARE:
+            fail(
+                f"train keeps only {1 - share:.0%} of {cls} objects "
+                f"(minimum {MIN_TRAIN_SHARE:.0%}); tune would starve the fit"
+            )
 
 
 def check_tune(rows, classes):

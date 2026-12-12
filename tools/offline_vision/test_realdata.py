@@ -517,6 +517,11 @@ class HD10K(Temp):
         self.assertEqual(splits["tune_carriers"], {"litter": 1, "liquid_stain": 1})
         self.assertEqual(len(splits["tune_recordings"]), 2)
         self.assertIn("optimistic", splits["tune_note"])
+        # The smaller carrier of each class goes to tune: 1 of 3 objects.
+        self.assertEqual(splits["tune_share"], {"litter": 0.3333, "liquid_stain": 0.3333})
+        self.assertEqual(
+            set(splits["tune_recordings"]), {"hd10k:2021-8-31-10-0-0", "hd10k:2021-9-15-10-0-0"}
+        )
         tune = {r["group"] for r in self.rows if r["split"] == "tune"}
         self.assertEqual(tune, set(splits["tune_recordings"]))
         # Tune and train each hold objects of both classes.
@@ -528,6 +533,51 @@ class HD10K(Temp):
         self.assertEqual(self.manifest["options"]["tune_fraction"], 0.15)
         self.assertEqual(self.manifest["screen"]["hit_count"], 0)
         self.assertGreater(self.manifest["screen"]["pairs_checked"], 0)
+
+    def test_tune_follows_object_share_not_recording_count(self):
+        # Two liquid carriers of very different sizes: 9 components vs 1.
+        members = hd10k_members()
+        rec, chunk = TRAIN_LIQUID[0][:2]
+        stem = name(rec, chunk, NS + 5)
+        rects = [(5 + 12 * i, 5, 10 + 12 * i, 10) for i in range(9)]
+        members[f"{TOP}train/liquid_dirts/liquid_dirts_masks/scene_1/{stem}.png"] = liquid_mask(rects)
+        with patch("sys.stdout", io.StringIO()):
+            root, key = self.build_hd10k(members, out="sizes")
+        splits = json.loads((root / "manifest.json").read_bytes())["splits"]
+        self.assertIn("hd10k:2021-9-15-10-0-0", splits["tune_recordings"])
+        self.assertNotIn("hd10k:2022-1-18-10-0-0", splits["tune_recordings"])
+        self.assertEqual(splits["tune_share"]["liquid_stain"], 0.1)
+
+    def test_stratified_selection(self):
+        counts = {
+            "litter": realdata.Counter({f"hd10k:r{i}": 10 + i for i in range(30)}),
+            "liquid_stain": realdata.Counter({"hd10k:2021-9-15": 13, "hd10k:2022-1-18": 87}),
+        }
+        tune = realdata.stratified(counts, 0, 0.15)
+        self.assertIn("hd10k:2021-9-15", tune)
+        self.assertNotIn("hd10k:2022-1-18", tune)
+        shares = realdata.tune_shares(counts, tune)
+        self.assertEqual(shares["liquid_stain"], 0.13)
+        self.assertLess(abs(shares["litter"] - 0.15), 0.03)  # greedy over 30 carriers
+        realdata.check_shares(shares)
+        self.assertEqual(realdata.stratified(counts, 0, 0.15), tune)
+        # Equal carriers tie; the seed breaks the tie reproducibly.
+        tie = {"litter": realdata.Counter({"a": 5, "b": 5}), "liquid_stain": realdata.Counter()}
+        picks = {frozenset(realdata.stratified(tie, seed, 0.15)) for seed in range(20)}
+        self.assertEqual(picks, {frozenset("a"), frozenset("b")})
+        self.assertEqual(realdata.stratified(tie, 3, 0.15), realdata.stratified(tie, 3, 0.15))
+        self.assertEqual(realdata.stratified(counts, 0, 0), set())
+
+    def test_share_guard(self):
+        realdata.check_shares({"litter": 0.4, "liquid_stain": 0.13})
+        with self.assertRaisesRegex(ValueError, "train keeps only 22% of liquid_stain"):
+            realdata.check_shares({"litter": 0.15, "liquid_stain": 0.78})
+        with self.assertRaisesRegex(ValueError, "tune has no liquid_stain"):
+            realdata.check_shares({"litter": 0.15, "liquid_stain": 0})
+        # A single carrier cannot be split: the build refuses rather than starve tune.
+        single = {"litter": realdata.Counter({"a": 3, "b": 1}), "liquid_stain": realdata.Counter({"c": 9})}
+        with self.assertRaisesRegex(ValueError, "tune has no liquid_stain"):
+            realdata.check_shares(realdata.tune_shares(single, realdata.stratified(single, 0, 0.15)))
 
     def test_tune_missing_a_train_class_fails(self):
         def obj(cls):
