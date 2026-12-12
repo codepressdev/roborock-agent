@@ -27,6 +27,7 @@ from roborock.roborock_typing import RoborockCommand as C
 
 from . import config, mapviz
 from .config import AUTH_FILE, CACHE_FILE, CAMERA_FILE, NAMES_FILE, RUN_DIR
+from .frames import AUTHORITY_S, FRESH_S, History, Permission
 from .transport import AgentChannel, CloudBusy, Scheduler, device_manager
 
 LOG = logging.getLogger("roborock_agent")
@@ -86,6 +87,7 @@ class Camera:
         self._started = False
         self.can_stop = None
         self.last_used = 0.0
+        self.history = History()
         self.frame_no = 0
         self.last_frame_at = 0.0
         self._jpeg_cache: tuple[int, bytes] | None = None
@@ -216,6 +218,7 @@ class Camera:
                     if q.full():
                         q.get_nowait()
                     q.put_nowait(frame)
+                self.history.tap(frame, self.frame_no, self.last_frame_at)
         except Exception:  # the track ends when the session closes
             LOG.info("camera stream ended")
             return
@@ -242,6 +245,7 @@ class Camera:
         return self._jpeg_cache[1]
 
     async def close_local(self) -> None:
+        self.history.end()
         if self._reader:
             self._reader.cancel()
             await asyncio.gather(self._reader, return_exceptions=True)
@@ -272,6 +276,7 @@ class Snapshot:
     captured: float
     generation: int
     png: bytes | None = None
+    stationary: bool = False
 
 
 class MoveInterrupted(RuntimeError):
@@ -289,6 +294,10 @@ class Robot:
         self._seq = 0
         self._lock = asyncio.Lock()
         self._control_generation = 0
+        self._steering = self._needs_stop = False
+        self._observations = self._observation_epoch = self._read_number = 0
+        self._position_epoch = 0
+        self._last_control_at = float("-inf")
         self._interrupt = asyncio.Event()
         self._idle_task: asyncio.Task | None = None
         self._camera_lock = asyncio.Lock()
@@ -336,6 +345,7 @@ class Robot:
 
     async def close(self) -> None:
         self._closing = True
+        self.end_observation()
         self._interrupt_moves()
         tasks = [t for t in (self._idle_task, self._startup, self._watch_task, self._map_task) if t]
         for task in tasks:
@@ -392,10 +402,27 @@ class Robot:
             await self.v1.status.refresh()
         except BaseException:
             self._idle = False
+            self._invalidate_position()
             raise
         if generation == self._generation:
             self._job_checked = time.monotonic()
             self._idle = self.v1.status.state_name in DONE_STATES
+            if not self._stationary():
+                self._invalidate_position()
+            if self.camera and self.camera.history.session and self._unsafe_steering_state():
+                # A poll can discover a job started outside this helper.
+                self.camera.history.permission = None
+                self._last_control_at = self._job_checked
+
+    def _stationary(self) -> bool:
+        return (not self.job_running() and time.monotonic() - self._job_checked < JOB_CHECK_S
+                and self.v1.status.state_name in {"idle", "paused", "charging", "charging_complete"}
+                and not self._interrupt.is_set())
+
+    def _invalidate_position(self):
+        self._position_epoch += 1
+        if self.snapshot:
+            self.snapshot.stationary = False
 
     async def _guard(self) -> None:
         self.cloud.check()
@@ -436,7 +463,10 @@ class Robot:
             self._idle = False
         if command in JOB_COMMANDS:
             self._job_until = time.monotonic() + JOB_GRACE_S
-        return await self.v1.command.send(command, params)
+        try:
+            return await self.v1.command.send(command, params)
+        finally:
+            self._last_control_at = time.monotonic()
 
     # ---- rooms and names -------------------------------------------------
     def _aliases(self) -> dict[str, int]:
@@ -475,13 +505,17 @@ class Robot:
     # ---- map -------------------------------------------------------------
     async def _read_map(self) -> Snapshot:
         generation = self._generation
+        stationary = self._stationary()
+        self._invalidate_position()
+        epoch = self._position_epoch
         await self.v1.map_content.refresh()
         md = self.v1.map_content.map_data
         if md is None:
             raise RuntimeError("No current map available.")
         captured = time.monotonic()
         await self.v1.rooms.refresh()
-        self.snapshot = Snapshot(md, self._rooms(md), captured, generation)
+        self.snapshot = Snapshot(md, self._rooms(md), captured, generation,
+                                 stationary=stationary and epoch == self._position_epoch and self._stationary())
         return self.snapshot
 
     async def _fresh_map(self) -> Snapshot:
@@ -609,6 +643,7 @@ class Robot:
         st = self.v1.status
         snap = self.snapshot
         pos = snap.data.vacuum_position if snap else None
+        age = time.monotonic() - snap.captured if snap else None
 
         def name(cls: Any, v: Any) -> Any:
             if v is None:
@@ -619,6 +654,9 @@ class Robot:
         return {
             "state": st.state_name,
             "battery": st.battery,
+            "map_age_s": round(age, 3) if age is not None else None,
+            "map_fresh": bool(pos and snap.stationary and snap.generation == self._generation
+                              and 0 <= age <= 15 and self._stationary()),
             "cleaning_mode": getattr(st, "current_cleaning_mode_name", None),
             "suction": name(VacuumModes, st.fan_power),
             "water": name(WaterModes, st.water_box_mode),
@@ -726,7 +764,9 @@ class Robot:
             return {"target": {"x": int(x), "y": int(y)}, "robot_reply": result}
 
     async def move(self, speed: float, turn: float = 0.0, ms: int = 1000, *,
-                   control_generation: int | None = None) -> dict[str, Any]:
+                   control_generation: int | None = None, steering=None) -> dict[str, Any]:
+        if self._steering and steering is None:
+            raise RuntimeError("Steering in progress.")
         generation = self.control_generation if control_generation is None else control_generation
         self._check_move(generation)
         speed = max(-MAX_SPEED, min(MAX_SPEED, float(speed)))
@@ -735,22 +775,28 @@ class Robot:
         async with self._lock:
             self._check_move(generation)
             if not self._rc_active:
-                await self._control_write("app_rc_start", generation=generation)
+                await self._control_write("app_rc_start", generation=generation, steering=steering)
                 await self._manual_wait(generation, 1.0)
+                if steering:
+                    await self._steer_status(generation)
             self._seq += 1
             params = [{"velocity": round(speed, 3), "omega": round(math.radians(turn), 3),
                        "duration": ms, "seqnum": self._seq}]
-            reply = await self._control_write("app_rc_move", params, generation=generation)
+            reply = await self._control_write("app_rc_move", params, generation=generation, steering=steering)
             await self._manual_wait(generation, ms / 1000 + 0.2)
+            self._last_control_at = time.monotonic()
             return {"speed_m_s": speed, "turn_deg_s": turn, "ms": ms, "robot_reply": reply}
 
-    async def _control_write(self, command: str, params: Any = None, *, generation: int | None = None) -> Any:
+    async def _control_write(self, command: str, params: Any = None, *, generation: int | None = None,
+                             steering=None) -> Any:
         motion = command in ("app_rc_start", "app_rc_move")
 
         async def write():
             if motion:
                 assert generation is not None
                 self._check_move(generation)
+                if steering:
+                    steering(command)
             try:
                 reply = await self._send(command, params)
                 # V1 decodes a bare "ok" as {} and can also return ["ok"].
@@ -806,6 +852,7 @@ class Robot:
             else:
                 reply = await self._control_write("app_pause", generation=generation)
                 result = {"stopped": "paused", "robot_reply": reply}
+            self._needs_stop = False
             if cancelled:
                 raise asyncio.CancelledError
             return result
@@ -888,6 +935,169 @@ class Robot:
         """Finish an upload before acknowledging off, or discard it if off won."""
         async with self._camera_lock:
             yield self.camera_current(generation)
+
+    def end_observation(self):
+        self._observation_epoch += 1
+        if self.camera:
+            self.camera.history.end()
+        return {"status": "ended"}
+
+    async def observe(self, *, wait=0, before=None):
+        generation = self.camera_generation
+        epoch = self._observation_epoch
+        if self._steering or self._observations >= 2 or not self.camera:
+            raise RuntimeError("Observation unavailable.")
+        self._observations += 1
+        self._read_number += 1
+        read = self._read_number
+        movement, control = self._generation, self.control_generation
+        try:
+            cam = self.camera
+            h = cam.history
+            h.permission = None
+            historical = before is not None
+            if historical:
+                if not h.current(h.session):
+                    raise ValueError("History unavailable.")
+                frames, more = h.page(before)
+                session = h.touch()
+            else:
+                async with asyncio.timeout(55):
+                    await self.ensure_camera(explicit=True, generation=generation)
+                if epoch != self._observation_epoch or not self.camera_current(generation):
+                    raise RuntimeError("Observation ended.")
+                session = h.touch()
+                h.tap(cam._latest, cam.frame_no, cam.last_frame_at)
+                if wait:
+                    await asyncio.sleep(wait)
+                else:
+                    try:
+                        await h.wait(session, self._last_control_at)
+                    except TimeoutError:
+                        pass
+                if not h.current(session) or not self.camera_current(generation):
+                    raise RuntimeError("Observation ended.")
+                frames, more = h.page()
+            result = await h.export(session, frames, more=more, historical=historical)
+            if not h.current(session) or not self.camera_current(generation):
+                raise RuntimeError("Observation ended.")
+            if (read == self._read_number and not historical and not self._needs_stop
+                    and result["status"] == "fresh" and frames[-1].at > self._last_control_at
+                    and not self._lock.locked() and movement == self._generation
+                    and control == self.control_generation and not self._interrupt.is_set()
+                    and not self._unsafe_steering_state()):
+                h.permission = Permission(frames[-1], control, movement)
+                result["from"] = frames[-1].id
+            return result
+        finally:
+            self._observations -= 1
+
+    def _unsafe_steering_state(self) -> bool:
+        if time.monotonic() < self._job_until or self.v1.status.error_code_name != "none":
+            return True
+        return self.v1.status.state_name not in (
+            {"manual_mode", "remote_control_active", "idle"} if self._rc_active
+            else {"idle", "paused", "charging", "charging_complete"})
+
+    async def _steer_status(self, control):
+        # A slow status read during manual startup must not hold stop behind it.
+        refresh = asyncio.create_task(self._refresh_job_state())
+        stopped = asyncio.create_task(self._interrupt.wait())
+        try:
+            await asyncio.wait({refresh, stopped}, return_when=asyncio.FIRST_COMPLETED, timeout=5)
+            self._check_move(control)
+            if not refresh.done():
+                raise TimeoutError
+            refresh.result()
+        finally:
+            for task in (refresh, stopped):
+                task.cancel()
+                task.add_done_callback(_observe)
+
+    @staticmethod
+    def validate_steer(speed, turn, ms, source):
+        if (not isinstance(source, str) or not source or type(ms) is not int or not 100 <= ms <= 1000
+                or any(type(v) not in (int, float) or not -cap <= v <= cap or not math.isfinite(v)
+                       for v, cap in ((speed, MAX_SPEED), (turn, MAX_TURN_DEG_S)))):
+            raise ValueError("Invalid steering request.")
+
+    async def steer(self, speed, turn, ms, source):
+        control, movement, generation = self.control_generation, self._generation, self.camera_generation
+        self.validate_steer(speed, turn, ms, source)
+        self._check_move(control)
+        if self._needs_stop or self._lock.locked() or self._steering or self._observations or not self.camera:
+            raise RuntimeError("Steering unavailable.")
+        cam = self.camera
+        h = cam.history
+        session, token = h.session, h.permission
+        command_at = None
+        motion = "failed"
+
+        def check():
+            self._check_move(control)
+            now = time.monotonic()
+            if (not h.current(session) or not self.camera_current(generation) or not cam.is_open
+                    or not token or source != token.sample.id or token.control != control
+                    or (command_at is None and now - token.sample.at > AUTHORITY_S)
+                    or (not self._rc_active and token.sample.at <= self._last_control_at)
+                    or self._generation != movement
+                    or now - cam.last_frame_at > FRESH_S or not h.samples
+                    or now - h.samples[-1].at > FRESH_S or self._end_failed):
+                raise RuntimeError("Observation unavailable.")
+
+        def dispatch(command):
+            nonlocal command_at, movement
+            self.validate_steer(speed, turn, ms, source)
+            check()
+            if self._unsafe_steering_state() or time.monotonic() - self._job_checked > FRESH_S:
+                raise RuntimeError("Cannot confirm safe manual state.")
+            if command == "app_rc_move":
+                command_at = time.monotonic()
+                h.begin_burst(token, command_at)
+            # _send increments this once before yielding, including our own start.
+            movement += 1
+
+        check()
+        if token.movement != movement:
+            raise RuntimeError("Observation superseded.")
+        h.permission = None
+        h.touch()
+        self._steering = self._needs_stop = True
+        try:
+            await self._steer_status(control)
+            check()
+            if self._lock.locked() or self._unsafe_steering_state():
+                raise RuntimeError("Control busy.")
+            await self.move(speed, turn, ms, control_generation=control, steering=dispatch)
+            motion = "sent"
+            settled = time.monotonic()
+            check()
+            await h.wait(session, settled, post=True)
+            check()
+            frames = h.burst
+            h.burst = None
+            result = await h.export(session, frames, command=command_at)
+            check()
+            if result["status"] != "fresh":
+                raise RuntimeError("Feedback stalled.")
+            result.update(motion=motion, evidence="received", settled_s=round(settled - command_at, 3))
+            if result["view_change"] == "changed":
+                self._needs_stop = False
+                h.permission = Permission(frames[-1], control, movement)
+                result["from"] = frames[-1].id
+            else:
+                result["advice"] = "Stop and reassess before driving."
+            return result
+        except Exception as exc:
+            if motion != "sent" and isinstance(exc, MoveInterrupted):
+                motion = "interrupted"
+            elif motion != "sent" and (command_at is not None or self._interrupt.is_set()):
+                motion = "uncertain"
+            return {"motion": motion, "evidence": "lost" if command_at is not None else "unavailable",
+                    "advice": "Stop and reassess. Do not resend."}
+        finally:
+            self._steering = False
+            h.burst = None
 
     async def look(self) -> bytes:
         generation = self.camera_generation

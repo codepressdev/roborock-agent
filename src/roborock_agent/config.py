@@ -91,3 +91,16 @@ def claim_helper():
         lock.close()
         raise
     return lock
+
+
+def sheet_directory(*, restart: bool = False) -> pathlib.Path:
+    """Only the owner of the helper lock sweeps crash leftovers at startup."""
+    directory = OUT_DIR / "observations"
+    if OUT_DIR.is_symlink() or directory.is_symlink():
+        raise RuntimeError("Private output unavailable.")
+    directory.mkdir(mode=0o700, exist_ok=True)
+    directory.chmod(0o700)
+    if restart:
+        for path in directory.glob("sheet-*"):
+            path.unlink(missing_ok=True)
+    return directory
