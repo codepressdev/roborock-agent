@@ -33,6 +33,9 @@ REAPPROACH_STANDOFF_MM = 1000.0
 _HORIZON_W_EPS = 1e-6
 
 # Default Qrevo-class low-mounted wide-angle bumper camera profile (uncalibrated).
+# Extrinsics match a live Qrevo Edge 3 Pro (roborock.vacuum.a296) on flat floor: the
+# floor horizon sits ~58% down a 960x540 frame (v ~= 314), so the bumper camera is
+# ~65 mm up and tilted ~6 deg down. A calibration.json always replaces this profile.
 DEFAULT_IMAGE_SIZE = (1280, 720)
 DEFAULT_INTRINSICS = {
     "fx": 560.0,
@@ -41,8 +44,8 @@ DEFAULT_INTRINSICS = {
     "cy": 360.0,
 }
 DEFAULT_EXTRINSICS = {
-    "height_mm": 80.0,
-    "pitch_deg": 3.0,
+    "height_mm": 65.0,
+    "pitch_deg": -6.0,
     "roll_deg": 0.0,
     "yaw_deg": 0.0,
     "forward_offset_mm": 165.0,

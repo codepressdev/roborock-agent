@@ -18,7 +18,7 @@ import secrets
 import time
 from collections import Counter, deque
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from roborock.data.containers import UserData
@@ -55,6 +55,22 @@ APPROACH_START_GRACE_S = 5.0
 SPOT_SCAN_SETTLE_S = 0.4
 SPOT_SCAN_TURN_DEG_S = 45.0
 SPOT_SCAN_FAST_TURN_DEG_S = 60.0
+SPOT_SCAN_FRAME_TIMEOUT_S = 2.0  # wait for a video frame that arrived after each pivot settled
+SPOT_SCAN_HEADING_TOLERANCE_DEG = 25.0
+# Qrevo Edge 3 Pro firmware answers ["ok"] to app_rc_move but ignores motion for ~4.5-5 s after
+# app_rc_start, even after status already reads manual_mode (~2.3 s). Cold starts wait for both.
+RC_WARMUP_S = 5.0
+RC_READY_POLL_S = 0.5
+RC_READY_TIMEOUT_S = 8.0
+RC_READY_STATES = {"manual_mode", "remote_control_active"}
+# After app_rc_end the firmware takes a moment to report idle again; a map read before then is not stationary.
+RC_EXIT_POLL_S = 0.5
+RC_EXIT_TIMEOUT_S = 5.0
+# project-box --from may re-check an older inspection when the robot stayed put.
+INSPECTION_TTL_S = 120.0
+MAP_FRESH_S = 15.0
+STATIONARY_POS_DRIFT_MM = 50.0
+STATIONARY_HEADING_DRIFT_DEG = 5.0
 MAX_INSPECTIONS = 8
 MAX_PHOTO_BYTES = 20 * 1024 * 1024
 
@@ -104,6 +120,7 @@ class Camera:
         self.history = History()
         self.frame_no = 0
         self.last_frame_at = 0.0
+        self._frame_arrived = asyncio.Event()
         self._jpeg_cache: tuple[int, bytes] | None = None
         self._subscribers: set[asyncio.Queue] = set()
         self._remote_queues: set[asyncio.Queue] = set()
@@ -241,6 +258,8 @@ class Camera:
                 self.frame_no += 1
                 self.last_frame_at = time.monotonic()
                 self._got_frame.set()
+                arrived, self._frame_arrived = self._frame_arrived, asyncio.Event()
+                arrived.set()
                 for q in self._subscribers:
                     if q.full():
                         q.get_nowait()
@@ -270,6 +289,27 @@ class Camera:
         self._latest.to_image().convert("RGB").save(buf, format="JPEG", quality=70)
         self._jpeg_cache = (self.frame_no, buf.getvalue())
         return self._jpeg_cache[1]
+
+    async def wait_next_frame(self, after_frame_no: int, timeout_s: float = 2.0) -> bool:
+        """Wait until a frame newer than after_frame_no has arrived. False on timeout or a closed session.
+
+        Never raises for a quiet stream: callers decide what a missing fresh frame means.
+        """
+        slice_s = 0.05
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        # Bounded by slice count as well as the clock, so a stalled clock cannot spin forever.
+        for _ in range(max(1, math.ceil(max(0.0, timeout_s) / slice_s))):
+            if self.frame_no > after_frame_no:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self.is_open:
+                return False
+            try:
+                # Short slices also notice frame counters advanced without the event.
+                await asyncio.wait_for(self._frame_arrived.wait(), min(remaining, slice_s))
+            except TimeoutError:  # asyncio.TimeoutError is TimeoutError on 3.11+
+                pass
+        return self.frame_no > after_frame_no
 
     def native_image(self):  # noqa: ANN201
         """Thread-safe native-resolution RGB PIL.Image copy of the newest camera frame."""
@@ -986,6 +1026,57 @@ class Robot:
             await self._control_write("app_rc_end")
             await asyncio.sleep(0.5)
 
+    async def _wait_rc_ready(self, generation: int, rc_started_at: float) -> bool:
+        """After a cold app_rc_start, wait until firmware will act on app_rc_move.
+
+        Requires both RC_WARMUP_S since rc_started_at and a status read showing manual
+        mode, bounded by RC_READY_TIMEOUT_S. A stop interrupts every wait and read. A
+        status read that fails or never shows manual mode only costs the bounded wait:
+        the time floor is what the firmware needs. Returns whether manual mode was seen.
+        """
+        floor = round(max(0.0, RC_WARMUP_S - (time.monotonic() - rc_started_at)), 3)
+        await self._manual_wait(generation, floor)
+        # Bound the polls by count too, so a test clock that never advances cannot spin.
+        polls = 1 + max(0, math.ceil(max(0.0, RC_READY_TIMEOUT_S - RC_WARMUP_S) / RC_READY_POLL_S))
+        for attempt in range(polls):
+            self._check_move(generation)
+            prev_cloud_last = self.cloud._last
+            try:
+                await self._refresh_interruptible(generation)
+            except MoveInterrupted:
+                raise
+            except Exception as exc:  # noqa: BLE001 - readiness is advisory past the time floor
+                LOG.info("manual mode readiness unconfirmed: %s", type(exc).__name__)
+                self._check_move(generation)
+                return False
+            ready = self.v1.status.state_name in RC_READY_STATES
+            # Make any cloud pacing before the next write interruptible by stop.
+            await self._pace_after_cloud_read(generation, prev_cloud_last)
+            if ready:
+                return True
+            if attempt == polls - 1 or time.monotonic() - rc_started_at >= RC_READY_TIMEOUT_S:
+                break
+            await self._manual_wait(generation, RC_READY_POLL_S)
+        LOG.info("manual mode not reported after %.1f s; continuing", RC_READY_TIMEOUT_S)
+        return False
+
+    async def _wait_rc_exit(self, generation: int) -> bool:
+        """After app_rc_end, poll status until the robot reads stationary again (bounded, interruptible)."""
+        polls = 1 + max(0, math.ceil(RC_EXIT_TIMEOUT_S / RC_EXIT_POLL_S))
+        started = time.monotonic()
+        for attempt in range(polls):
+            self._check_move(generation)
+            prev_cloud_last = self.cloud._last
+            await self._refresh_interruptible(generation)
+            if self._stationary():
+                await self._pace_after_cloud_read(generation, prev_cloud_last)
+                return True
+            if attempt == polls - 1 or time.monotonic() - started >= RC_EXIT_TIMEOUT_S:
+                break
+            await self._pace_after_cloud_read(generation, prev_cloud_last)
+            await self._manual_wait(generation, RC_EXIT_POLL_S)
+        return False
+
     async def _wait_interruptible(self, delay: float, generation: int) -> None:
         self._check_move(generation)
         try:
@@ -1255,7 +1346,7 @@ class Robot:
             self._check_move(generation)
             if not self._rc_active:
                 await self._control_write("app_rc_start", generation=generation, steering=steering)
-                await self._manual_wait(generation, 1.0)
+                await self._wait_rc_ready(generation, time.monotonic())
                 if steering:
                     await self._steer_status(generation)
             self._seq += 1
@@ -1354,15 +1445,42 @@ class Robot:
                 await self._control_write("app_rc_end", generation=generation)
             reply = await self._control_write("app_stop", generation=generation)
             self._needs_stop = False
-            await self._refresh_job_state()
-            state = self.v1.status.state_name
-            if state in CLEAN_JOB_STATES:
+            state, clean = await self._await_clean_after_stop(generation)
+            if clean:
                 self._job_until = float("-inf")
             if cancelled:
                 raise asyncio.CancelledError
-            return {"cancelled": state in CLEAN_JOB_STATES, "state": state, "robot_reply": reply}
+            return {"cancelled": clean, "state": state, "robot_reply": reply}
         finally:
             self._lock.release()
+
+    async def _await_clean_after_stop(self, generation: int) -> tuple[str | None, bool]:
+        """Poll status after app_stop until a clean state, JOB_TEARDOWN_TIMEOUT_S, or a newer stop.
+
+        Firmware settles to idle 1-2 s after app_stop. Only a successful status read that
+        shows a clean state counts; a failed read (cloud busy, timeout) keeps polling.
+        """
+        state = self.v1.status.state_name
+        try:
+            async with asyncio.timeout(JOB_TEARDOWN_TIMEOUT_S):
+                while True:
+                    prev_cloud_last = self.cloud._last
+                    try:
+                        await self._refresh_interruptible(generation)
+                    except MoveInterrupted:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - keep polling until the deadline
+                        LOG.info("status after app_stop unavailable: %s", type(exc).__name__)
+                    else:
+                        state = self.v1.status.state_name
+                        if state in CLEAN_JOB_STATES:
+                            return state, True
+                        await self._pace_after_cloud_read(generation, prev_cloud_last)
+                    await self._wait_interruptible(JOB_TEARDOWN_POLL_S, generation)
+        except (TimeoutError, MoveInterrupted):
+            # A later stop owns the robot now; report the last confirmed state honestly.
+            pass
+        return state, False
 
     async def dock(self) -> dict[str, Any]:
         async with self._lock:
@@ -1678,7 +1796,53 @@ class Robot:
         if snap is None or not snap.data.vacuum_position:
             return False
         age = time.monotonic() - snap.captured
-        return bool(snap.stationary and snap.generation == self._generation and 0 <= age <= 15 and self._stationary())
+        return bool(snap.stationary and snap.generation == self._generation and 0 <= age <= MAP_FRESH_S
+                    and self._stationary())
+
+    def _stationary_by_last_status(self) -> bool:
+        """_stationary() without its status-age limit: nothing seen since the last read says it moved."""
+        return (self._idle and not self._rc_active and time.monotonic() >= self._job_until
+                and self.v1.status.state_name in {"idle", "paused", "charging", "charging_complete"}
+                and not self._interrupt.is_set())
+
+    async def _revalidate_inspection(self, record: SpotInspection) -> SpotInspection:
+        """Re-check an inspection whose map pose aged past MAP_FRESH_S while the robot stayed put.
+
+        Reads fresh status and map, then fails closed unless the robot is still stationary
+        at the same command generation and within STATIONARY_POS_DRIFT_MM and
+        STATIONARY_HEADING_DRIFT_DEG of the pose the frame was taken from. On success the
+        record is re-anchored to the new map read so later boxes skip this refresh.
+        """
+        snap = self.snapshot
+        if snap is None or not snap.stationary or not self._stationary_by_last_status():
+            raise RuntimeError("Map pose is stale or robot is not stationary (map_fresh=false).")
+        self.cloud.check()
+        await self._refresh_job_state()
+        if (not self._stationary() or record.generation != self._generation
+                or record.position_epoch != self._position_epoch):
+            raise RuntimeError("Robot moved since inspection; re-run spot-inspect or spot-scan.")
+        snap = await self._fresh_map()
+        pos = snap.data.vacuum_position
+        # _read_map advances position_epoch itself; snap.stationary is False if anything
+        # else invalidated the pose during the read.
+        if (not snap.stationary or not self._stationary() or snap.generation != self._generation
+                or record.generation != self._generation or pos is None or pos.a is None):
+            raise RuntimeError("Robot moved since inspection; re-run spot-inspect or spot-scan.")
+        # A scan ends facing its last heading; an inspect never turned.
+        ref_heading = record.headings[-1].heading_deg if record.kind == "scan" else record.base_heading_deg
+        drift_mm = math.hypot(float(pos.x) - record.pose_x_mm, float(pos.y) - record.pose_y_mm)
+        drift_deg = abs(projection.angle_diff_deg(float(pos.a), ref_heading))
+        if drift_mm > STATIONARY_POS_DRIFT_MM or drift_deg > STATIONARY_HEADING_DRIFT_DEG:
+            raise RuntimeError(
+                f"Robot moved since inspection ({drift_mm:.0f} mm, {drift_deg:.1f} deg); "
+                "re-run spot-inspect or spot-scan."
+            )
+        if not self._is_map_fresh():
+            raise RuntimeError("Map pose is stale or robot is not stationary (map_fresh=false).")
+        renewed = replace(record, position_epoch=self._position_epoch)
+        if record.inspection_id in self._inspections:
+            self._inspections[record.inspection_id] = renewed
+        return renewed
 
     def _record_inspection(self, record: SpotInspection) -> None:
         self._inspections[record.inspection_id] = record
@@ -1804,6 +1968,7 @@ class Robot:
         self._scanning = True
         completed_rotations = False
         raw_frames: list[tuple[int, Any]] = []
+        unconfirmed_frames: list[int] = []
         try:
             img0 = await asyncio.to_thread(self.camera.native_image)
             raw_frames.append((0, img0))
@@ -1812,8 +1977,16 @@ class Robot:
                 self._check_move(generation)
                 if not self.camera_current(cam_gen) or not self.camera.is_open:
                     raise RuntimeError("Camera closed during spot-scan.")
+                # The first pivot pays the RC warm-up inside move(); later pivots reuse manual mode.
                 await self.move(0.0, turn_deg_s, step_ms, control_generation=generation)
                 await self._manual_wait(generation, SPOT_SCAN_SETTLE_S)
+                if not self.camera_current(cam_gen) or not self.camera.is_open:
+                    raise RuntimeError("Camera closed during spot-scan.")
+                # Use a frame that arrived after the pivot settled, never one buffered mid-turn.
+                settled_frame_no = self.camera.frame_no
+                if not await self.camera.wait_next_frame(settled_frame_no, SPOT_SCAN_FRAME_TIMEOUT_S):
+                    unconfirmed_frames.append(k)
+                self._check_move(generation)
                 if not self.camera_current(cam_gen) or not self.camera.is_open:
                     raise RuntimeError("Camera closed during spot-scan.")
                 img_k = await asyncio.to_thread(self.camera.native_image)
@@ -1834,11 +2007,14 @@ class Robot:
                     if completed_rotations:
                         raise
 
-        # Reconcile headings with a fresh stationary map when available.
+        # Reconcile headings with a fresh stationary map when available. Firmware keeps
+        # reporting manual mode briefly after app_rc_end, so confirm stationary first.
         heading_reconciled = False
+        heading_drift: float | None = None
         final_headings = [projection._wrap_deg(heading_0 + k * step_deg) for k in range(headings)]
         try:
-            await self._refresh_job_state()
+            if not await self._wait_rc_exit(generation):
+                LOG.info("robot not confirmed stationary after spot-scan")
             end_snap = await self._fresh_map()
             end_pos = end_snap.data.vacuum_position
             if end_pos is not None:
@@ -1847,7 +2023,8 @@ class Robot:
                 if end_pos.a is not None:
                     expected_final = projection._wrap_deg(heading_0 + (headings - 1) * step_deg)
                     delta = projection.angle_diff_deg(float(end_pos.a), expected_final)
-                    if abs(delta) <= 25.0:
+                    heading_drift = delta
+                    if abs(delta) <= SPOT_SCAN_HEADING_TOLERANCE_DEG:
                         final_headings = [
                             projection._wrap_deg(heading_0 + k * step_deg + delta * (k / (headings - 1)))
                             for k in range(headings)
@@ -1885,7 +2062,7 @@ class Robot:
                 headings=heading_records,
             )
         )
-        return {
+        response = {
             "inspection_id": scan_id,
             "scan_id": scan_id,
             **result,
@@ -1901,6 +2078,27 @@ class Robot:
             "heading_reconciled": heading_reconciled,
             "map_fresh": self._is_map_fresh(),
         }
+        warnings = []
+        if not heading_reconciled:
+            if heading_drift is not None:
+                warnings.append(
+                    f"Final heading deviated by {abs(heading_drift):.0f} deg from expected; "
+                    "scan headings may be unverified."
+                )
+            else:
+                warnings.append(
+                    "Final heading could not be confirmed from a fresh stationary map; "
+                    "scan headings may be unverified."
+                )
+        if unconfirmed_frames:
+            warnings.append(
+                "No new camera frame arrived after the pivot for heading(s) "
+                + ", ".join(str(k) for k in unconfirmed_frames)
+                + "; those views may repeat an earlier frame."
+            )
+        if warnings:
+            response["warning"] = " ".join(warnings)
+        return response
 
     async def project_box(
         self,
@@ -1918,11 +2116,14 @@ class Robot:
             record = self._inspections[from_inspection]
             if record.generation != self._generation or record.position_epoch != self._position_epoch:
                 raise RuntimeError("Robot moved since inspection; re-run spot-inspect or spot-scan.")
-            if not self._is_map_fresh():
-                raise RuntimeError("Map pose is stale or robot is not stationary (map_fresh=false).")
+            if not 0 <= time.monotonic() - record.captured_at <= INSPECTION_TTL_S:
+                raise RuntimeError("Inspection expired; re-run spot-inspect or spot-scan.")
             idx = 0 if heading_index is None else heading_index
             if isinstance(idx, bool) or type(idx) is not int or not 0 <= idx < len(record.headings):
                 raise ValueError(f"Invalid heading index: {heading_index!r}.")
+            if not self._is_map_fresh():
+                # Inspecting crops often takes longer than MAP_FRESH_S. Re-check instead of refusing.
+                record = await self._revalidate_inspection(record)
             hrec = record.headings[idx]
             pose_x, pose_y, heading_deg = record.pose_x_mm, record.pose_y_mm, hrec.heading_deg
             image_size = hrec.image_size

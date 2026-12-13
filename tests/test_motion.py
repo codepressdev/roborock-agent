@@ -153,6 +153,11 @@ class Motion(unittest.IsolatedAsyncioTestCase):
                 await self.release.wait()
             if self.fail == op:
                 raise RoborockException("Lost reply")
+            # Like the firmware, report manual mode once driving starts and idle once it ends.
+            if op == "app_rc_start":
+                self.r.v1.status.state_name = "manual_mode"
+            elif op == "app_rc_end" and self.r.v1.status.state_name == "manual_mode":
+                self.r.v1.status.state_name = "idle"
             if self.on_write:
                 self.on_write(op, params)
             return self.reply
@@ -169,7 +174,7 @@ class Motion(unittest.IsolatedAsyncioTestCase):
     async def test_stop_during_startup_and_stale_preflight(self):
         before = self.r.control_generation
         move = self.dispatch("move", speed=0.1)
-        await self.timer(1)
+        await self.timer(robot.RC_WARMUP_S)
         self.assertEqual(await asyncio.wait_for(self.dispatch("stop"), 1), {"stopped": "manual driving ended"})
         with self.assertRaises(robot.MoveInterrupted):
             await move
@@ -185,7 +190,7 @@ class Motion(unittest.IsolatedAsyncioTestCase):
 
     async def test_max_burst_and_pending_move_interrupted_then_fresh_move(self):
         move = self.dispatch("move", speed=1, turn=-180, ms=4000)
-        await self.timer(1, advance=True)
+        await self.timer(robot.RC_WARMUP_S, advance=True)
         await self.timer(3.2)
         queued = self.dispatch("move", speed=0.2)
         await asyncio.sleep(0)
@@ -194,39 +199,39 @@ class Motion(unittest.IsolatedAsyncioTestCase):
         for task in (move, queued):
             with self.assertRaises(robot.MoveInterrupted):
                 await task
-        self.assertEqual(self.now, 1)
+        self.assertEqual(self.now, robot.RC_WARMUP_S)
         self.advance(4)
         await asyncio.sleep(0)
-        self.assertWire("app_rc_start", "app_rc_move", "app_rc_end")
-        self.assertEqual(self.params[1], [{"velocity": 0.3, "omega": -1.571, "duration": 3000, "seqnum": 1}])
+        self.assertWire("app_rc_start", C.GET_STATUS, "app_rc_move", "app_rc_end")
+        self.assertEqual(self.params[2], [{"velocity": 0.3, "omega": -1.571, "duration": 3000, "seqnum": 1}])
 
         fresh = self.dispatch("move", speed=-1, turn=180, ms=0)
-        await self.timer(1, advance=True)
+        await self.timer(robot.RC_WARMUP_S, advance=True)
         await self.timer(0.3, advance=True)
         self.assertEqual(await fresh, {"speed_m_s": -0.3, "turn_deg_s": 90, "ms": 100, "robot_reply": ["ok"]})
         self.assertEqual(self.params[-1], [{"velocity": -0.3, "omega": 1.571, "duration": 100, "seqnum": 2}])
-        self.assertWire("app_rc_start", "app_rc_move", "app_rc_end", "app_rc_start", "app_rc_move")
+        self.assertWire("app_rc_start", C.GET_STATUS, "app_rc_move", "app_rc_end", "app_rc_start", C.GET_STATUS, "app_rc_move")
 
     async def test_stop_during_move_write_waits_for_one_reply(self):
         self.block = "app_rc_move"
         move = self.dispatch("move", speed=0.1)
-        await self.timer(1, advance=True)
+        await self.timer(robot.RC_WARMUP_S, advance=True)
         await asyncio.wait_for(self.entered.wait(), 1)
         stop = self.dispatch("stop")
         await asyncio.sleep(0)
         self.assertFalse(stop.done())
-        self.assertWire("app_rc_start", "app_rc_move")
+        self.assertWire("app_rc_start", C.GET_STATUS, "app_rc_move")
         self.release.set()
         with self.assertRaises(robot.MoveInterrupted):
             await asyncio.wait_for(move, 1)
         await asyncio.wait_for(stop, 1)
         self.assertTrue(self.timers.empty())
-        self.assertWire("app_rc_start", "app_rc_move", "app_rc_end")
+        self.assertWire("app_rc_start", C.GET_STATUS, "app_rc_move", "app_rc_end")
 
     async def test_failed_move_during_stop_is_reported_without_replay(self):
         self.block = self.fail = "app_rc_move"
         move = self.dispatch("move", speed=0.1)
-        await self.timer(1, advance=True)
+        await self.timer(robot.RC_WARMUP_S, advance=True)
         await asyncio.wait_for(self.entered.wait(), 1)
         stop = self.dispatch("stop")
         await asyncio.sleep(0)
@@ -234,7 +239,7 @@ class Motion(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "unconfirmed.*Lost reply"):
             await move
         await stop
-        self.assertWire("app_rc_start", "app_rc_move", "app_rc_end")
+        self.assertWire("app_rc_start", C.GET_STATUS, "app_rc_move", "app_rc_end")
 
     async def test_failed_end_is_reported_to_cli_and_not_replayed(self):
         self.r._rc_active = True
@@ -273,7 +278,7 @@ class Motion(unittest.IsolatedAsyncioTestCase):
     async def test_cloud_stop_rejected_during_gap_never_queues_or_replays(self):
         self.local = False
         move = self.dispatch("move", speed=0.1)
-        await self.timer(1)
+        await self.timer(robot.RC_WARMUP_S)
         with self.assertRaisesRegex(RuntimeError, "unconfirmed.*Cloud unavailable"):
             await self.r.stop()
         with self.assertRaises(robot.MoveInterrupted):
@@ -294,7 +299,7 @@ class Motion(unittest.IsolatedAsyncioTestCase):
 
     async def test_close_interrupts_without_motion_and_rejects_late_move(self):
         move = self.dispatch("move", speed=0.1)
-        await self.timer(1)
+        await self.timer(robot.RC_WARMUP_S)
         await asyncio.wait_for(self.r.close(), 1)
         with self.assertRaises(robot.MoveInterrupted):
             await move
@@ -304,17 +309,17 @@ class Motion(unittest.IsolatedAsyncioTestCase):
 
     async def test_dock_waits_for_burst_and_exits_manual_first(self):
         move = self.dispatch("move", speed=0.1234)
-        await self.timer(1, advance=True)
+        await self.timer(robot.RC_WARMUP_S, advance=True)
         await self.timer(1.2)
         dock = self.dispatch("dock")
         await asyncio.sleep(0)
         self.assertTrue(self.r.job_running())
-        self.assertWire("app_rc_start", "app_rc_move")
+        self.assertWire("app_rc_start", C.GET_STATUS, "app_rc_move")
         self.advance(1.2)
         await asyncio.wait_for(asyncio.gather(move, dock), 1)
         self.assertFalse(self.r._rc_active)
         self.assertTrue(self.r.job_running())
-        self.assertWire("app_rc_start", "app_rc_move", "app_rc_end", "app_charge")
+        self.assertWire("app_rc_start", C.GET_STATUS, "app_rc_move", "app_rc_end", "app_charge")
 
     async def test_stop_preempts_start_queued_behind_another_write(self):
         self.block = "app_charge"
@@ -377,7 +382,7 @@ class Motion(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancelled_startup_invalidates_waiting_move(self):
         move = self.dispatch("move", speed=0.1)
-        await self.timer(1)
+        await self.timer(robot.RC_WARMUP_S)
         queued = self.dispatch("move", speed=0.2)
         await asyncio.sleep(0)
         move.cancel()
@@ -801,6 +806,129 @@ class Motion(unittest.IsolatedAsyncioTestCase):
         small = await self.dispatch("vantage-points", room="Kitchen", max_points=3, min_spacing_mm=1800)
         self.assertEqual(len(small["points"]), 1)
         self.assertGreaterEqual(small["points"][0]["clearance_mm"], 250)
+
+
+    # ---- manual-mode warm-up (Qrevo Edge 3 Pro ignores app_rc_move for ~5 s) ----
+    async def test_cold_start_waits_for_warmup_and_manual_mode_then_warm_bursts_skip_it(self):
+        move = self.dispatch("move", speed=0.1, ms=500)
+        await self.timer(robot.RC_WARMUP_S)
+        await asyncio.sleep(0)
+        # Nothing moves and nothing is read before the warm-up floor elapses.
+        self.assertWire("app_rc_start")
+        self.advance(robot.RC_WARMUP_S)
+        await self.timer(0.7, advance=True)
+        await asyncio.wait_for(move, 1)
+        self.assertWire("app_rc_start", C.GET_STATUS, "app_rc_move")
+
+        # Back-to-back burst while manual mode is active: no warm-up and no status read.
+        again = self.dispatch("move", speed=0.1, ms=500)
+        await self.timer(0.7, advance=True)
+        await asyncio.wait_for(again, 1)
+        self.assertWire("app_rc_start", C.GET_STATUS, "app_rc_move", "app_rc_move")
+        self.assertEqual(self.now, robot.RC_WARMUP_S + 1.4)
+
+    async def test_warmup_polls_until_firmware_reports_manual_mode(self):
+        polls = 0
+
+        def on_write(op, params):
+            if op == "app_rc_start":
+                self.r.v1.status.state_name = "idle"  # status lags behind the accepted start
+
+        def on_status():
+            nonlocal polls
+            polls += 1
+            if polls >= 3:
+                self.r.v1.status.state_name = "manual_mode"
+
+        self.on_write, self.on_status = on_write, on_status
+        move = self.dispatch("move", speed=0.1, ms=500)
+        await self.timer(robot.RC_WARMUP_S, advance=True)
+        await self.timer(robot.RC_READY_POLL_S, advance=True)
+        await self.timer(robot.RC_READY_POLL_S, advance=True)
+        await self.timer(0.7, advance=True)
+        await asyncio.wait_for(move, 1)
+        self.assertWire("app_rc_start", C.GET_STATUS, C.GET_STATUS, C.GET_STATUS, "app_rc_move")
+
+    async def test_warmup_is_bounded_when_manual_mode_is_never_reported(self):
+        def on_write(op, params):
+            if op == "app_rc_start":
+                self.r.v1.status.state_name = "idle"  # older firmware never reports manual_mode
+
+        self.on_write = on_write
+        move = self.dispatch("move", speed=0.1, ms=500)
+        await self.timer(robot.RC_WARMUP_S, advance=True)
+        polls = 1 + math.ceil((robot.RC_READY_TIMEOUT_S - robot.RC_WARMUP_S) / robot.RC_READY_POLL_S)
+        for _ in range(polls - 1):
+            await self.timer(robot.RC_READY_POLL_S, advance=True)
+        await self.timer(0.7, advance=True)
+        await asyncio.wait_for(move, 1)
+        self.assertWire("app_rc_start", *([C.GET_STATUS] * polls), "app_rc_move")
+        self.assertAlmostEqual(self.now - 0.7, robot.RC_READY_TIMEOUT_S)
+
+    async def test_stop_during_readiness_poll_interrupts_without_motion(self):
+        def on_write(op, params):
+            if op == "app_rc_start":
+                self.r.v1.status.state_name = "idle"
+
+        self.on_write = on_write
+        move = self.dispatch("move", speed=0.1)
+        await self.timer(robot.RC_WARMUP_S, advance=True)
+        await self.timer(robot.RC_READY_POLL_S)
+        self.assertEqual(await asyncio.wait_for(self.dispatch("stop"), 1), {"stopped": "manual driving ended"})
+        with self.assertRaises(robot.MoveInterrupted):
+            await asyncio.wait_for(move, 1)
+        self.assertFalse(self.r._rc_active)
+        self.assertWire("app_rc_start", C.GET_STATUS, "app_rc_end")
+
+    # ---- cancel waits for the firmware to settle -------------------------
+    async def test_cancel_polls_until_firmware_settles_to_idle(self):
+        polls = 0
+
+        def on_status():
+            nonlocal polls
+            polls += 1
+            if polls >= 2:
+                self.r.v1.status.state_name = "idle"  # firmware settles ~1-2 s after app_stop
+
+        self.on_status = on_status
+        self.r.v1.status.state_name = "going_to_target"
+        task = self.dispatch("cancel")
+        await self.timer(robot.JOB_TEARDOWN_TIMEOUT_S)
+        await self.timer(robot.JOB_TEARDOWN_POLL_S, advance=True)
+        res = await asyncio.wait_for(task, 1)
+        self.assertEqual(res, {"cancelled": True, "state": "idle", "robot_reply": ["ok"]})
+        self.assertWire("app_stop", C.GET_STATUS, C.GET_STATUS)
+        self.assertFalse(self.r.job_running())
+
+    async def test_cancel_reports_false_when_still_active_after_timeout_and_never_docks(self):
+        self.r.v1.status.state_name = "going_to_target"
+        task = self.dispatch("cancel")
+        await self.timer(robot.JOB_TEARDOWN_TIMEOUT_S)
+        await self.timer(robot.JOB_TEARDOWN_POLL_S)
+        self.advance(robot.JOB_TEARDOWN_TIMEOUT_S)
+        res = await asyncio.wait_for(task, 1)
+        self.assertEqual(res, {"cancelled": False, "state": "going_to_target", "robot_reply": ["ok"]})
+        ops = [op for _, op in self.trace]
+        self.assertEqual(ops[0], "app_stop")
+        self.assertTrue(set(ops[1:]) <= {C.GET_STATUS})
+        self.assertNotIn("app_charge", ops)
+
+    async def test_cancel_keeps_polling_through_cloud_busy_and_reports_false(self):
+        def on_write(op, params):
+            if op == "app_stop":
+                self.local = False  # LAN drops; the cloud is cooling down
+                self.r.cloud._until = self.now + 60
+
+        self.on_write = on_write
+        self.r.v1.status.state_name = "paused"
+        task = self.dispatch("cancel")
+        await self.timer(robot.JOB_TEARDOWN_TIMEOUT_S)
+        await self.timer(robot.JOB_TEARDOWN_POLL_S)
+        self.advance(robot.JOB_TEARDOWN_TIMEOUT_S)
+        res = await asyncio.wait_for(task, 1)
+        # The stale "paused" reading is never mistaken for a confirmed clean state.
+        self.assertEqual(res, {"cancelled": False, "state": "paused", "robot_reply": ["ok"]})
+        self.assertWire("app_stop")
 
 
 class CliTests(unittest.TestCase):

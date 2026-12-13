@@ -39,6 +39,11 @@ async def _request(cmd: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _helper_alive() -> bool:
+    try:
+        # Never talk to a socket in a temp directory someone else controls.
+        config.prepare_socket_dir()
+    except (OSError, RuntimeError) as exc:
+        sys.exit(f"Cannot use the helper socket: {exc}")
     if not config.SOCKET.exists():
         return False
     try:
