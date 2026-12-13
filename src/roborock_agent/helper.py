@@ -8,6 +8,8 @@ local viewer and no active remote viewing attempt.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import logging
 import os
@@ -42,14 +44,14 @@ class Helper:
         try:
             req = json.loads(await reader.readline())
             cmd, args = req.get("cmd", ""), req.get("args", {})
-            if cmd in ("observe", "steer"):
+            if cmd in ("observe", "steer", "spot-inspect", "spot-scan", "project-box"):
                 args = {**args, **req.get("private", {})}
             result = await self.dispatch(cmd, args)
             resp: dict[str, Any] = {"ok": True, "result": result}
             if cmd == "steer":
                 self.viewer.record(cmd, self._motion_args(args), result["motion"] == "sent")
             elif cmd != "observe":
-                self.viewer.record(cmd, args, True)
+                self.viewer.record(cmd, self._viewer_args(cmd, args), True)
         except Exception as e:  # report every failure to the CLI
             LOG.warning("request failed")
             if cmd == "steer":
@@ -59,7 +61,7 @@ class Helper:
                 resp = {"ok": False, "error": "Observation unavailable. Check camera, history and robot state."}
             else:
                 resp = {"ok": False, "error": f"{type(e).__name__}: {e}"}
-                self.viewer.record(cmd, args, False, "Command failed.")
+                self.viewer.record(cmd, self._viewer_args(cmd, args), False, "Command failed.")
         finally:
             self.busy -= 1
             self.last_request = time.monotonic()
@@ -72,6 +74,35 @@ class Helper:
         if not isinstance(args, dict):
             return {}
         return {k: args[k] for k in ("speed", "turn", "ms") if type(args.get(k)) in (float, int)}
+
+    @staticmethod
+    def _viewer_args(cmd: str, args: Any) -> dict[str, Any]:
+        if not isinstance(args, dict):
+            return {}
+        if cmd == "spot-inspect":
+            return {}
+        if cmd == "spot-scan":
+            return {k: args[k] for k in ("headings",) if type(args.get(k)) is int}
+        if cmd == "project-box":
+            return {k: args[k] for k in ("margin_mm", "heading") if type(args.get(k)) in (int, float)}
+        return args
+
+    @staticmethod
+    def _decode_photo(args: dict[str, Any]) -> bytes | None:
+        if "photo_bytes" in args and args["photo_bytes"] is not None:
+            raw = args["photo_bytes"]
+            if not isinstance(raw, (bytes, bytearray)):
+                raise ValueError("Invalid reference photo payload.")
+            return bytes(raw)
+        if "photo_b64" in args and args["photo_b64"] is not None:
+            encoded = args["photo_b64"]
+            if not isinstance(encoded, str):
+                raise ValueError("Invalid reference photo encoding.")
+            try:
+                return base64.b64decode(encoded.encode("ascii"), validate=True)
+            except (UnicodeEncodeError, binascii.Error) as exc:
+                raise ValueError("Invalid base64 reference photo.") from exc
+        return None
 
     async def dispatch(self, cmd: str, a: dict[str, Any]) -> Any:
         r = self.robot
@@ -110,6 +141,19 @@ class Helper:
             path = out / "look.jpg"
             path.write_bytes(await r.look())
             return {"image": str(path)}
+        if cmd == "spot-inspect":
+            return await r.spot_inspect(photo_bytes=self._decode_photo(a))
+        if cmd == "spot-scan":
+            return await r.spot_scan(headings=a.get("headings", 4), photo_bytes=self._decode_photo(a))
+        if cmd == "project-box":
+            if "box" not in a:
+                raise ValueError("project-box requires a 4-element box [left, top, right, bottom].")
+            return await r.project_box(
+                a["box"],
+                margin_mm=a.get("margin_mm", 300),
+                from_inspection=a.get("from"),
+                heading_index=a.get("heading"),
+            )
         if cmd == "camera-off":
             try:
                 await r.close_camera()
@@ -175,7 +219,7 @@ class Helper:
             await self.viewer.start(config.VIEWER_PORT)
             if self.cloud:
                 await self.cloud.start()
-            self.server = await asyncio.start_unix_server(self.handle, path=str(config.SOCKET))
+            self.server = await asyncio.start_unix_server(self.handle, path=str(config.SOCKET), limit=2**24)
             os.chmod(config.SOCKET, 0o600)
             LOG.info("helper ready")
             async with self.server:
