@@ -81,6 +81,12 @@ def call(cmd: str, quiet: bool = False, **args: Any) -> Any:
         print(json.dumps({"error": "Reply lost. Stop and reassess. Do not resend."}))
         sys.exit(1)
     if not resp.get("ok"):
+        error = str(resp.get("error") or "")
+        if "Unknown command" in error:
+            print(json.dumps({
+                "error": f"Running helper does not support '{cmd}' ({error}). Restart it with: roborock-agent quit",
+            }, indent=1))
+            sys.exit(1)
         print(json.dumps({"error": resp.get("error")}, indent=1))
         sys.exit(1)
     if not quiet:
@@ -182,11 +188,23 @@ def _main() -> None:
     s.add_argument("room", nargs="*")
     s.add_argument("--x", type=int)
     s.add_argument("--y", type=int)
+    s = sub.add_parser("approach", help="glide smoothly to an open-floor standoff point short of a target")
+    s.add_argument("--room", help="target room name")
+    s.add_argument("--x", type=int, help="target x in map mm")
+    s.add_argument("--y", type=int, help="target y in map mm")
+    s.add_argument("--stop-at-mm", type=int, default=1000, help="standoff distance in mm (300..2500, default 1000)")
+    s.add_argument("--step-mm", type=int, default=None, help="optional stepped hop size in mm (200..2000)")
+    s.add_argument("--max-hops", type=int, default=12, help="max hops in stepped mode (1..25, default 12)")
+    s = sub.add_parser("vantage-points", help="well-spaced open-floor viewpoints covering a room")
+    s.add_argument("--room", required=True, help="room name")
+    s.add_argument("--max-points", type=int, default=3, help="maximum viewpoints (1..8, default 3)")
+    s.add_argument("--min-spacing-mm", type=int, default=1800, help="minimum spacing in mm (300..6000, default 1800)")
     s = sub.add_parser("move", help="one manual burst: move SPEED [TURN] [MS]")
     s.add_argument("speed", type=float, help="m/s, -0.3..0.3, negative = reverse")
     s.add_argument("turn", type=float, nargs="?", default=0.0, help="deg/s, -90..90, positive = left")
     s.add_argument("ms", type=int, nargs="?", default=1000, help="100..3000")
     sub.add_parser("stop", help="stop now: end manual driving, or pause a job")
+    sub.add_parser("cancel", help="abort a paused or active job without docking")
     sub.add_parser("dock", help="go back to the dock")
 
     s = sub.add_parser("mode", help="set cleaning mode, suction, water and route")
@@ -254,6 +272,11 @@ def _main() -> None:
         return
     if a.cmd == "go-to":
         return call("go-to", room=" ".join(a.room) or None, x=a.x, y=a.y)
+    if a.cmd == "approach":
+        return call("approach", room=a.room, x=a.x, y=a.y,
+                    stop_at_mm=a.stop_at_mm, step_mm=a.step_mm, max_hops=a.max_hops)
+    if a.cmd == "vantage-points":
+        return call("vantage-points", room=a.room, max_points=a.max_points, min_spacing_mm=a.min_spacing_mm)
     if a.cmd == "move":
         return call("move", speed=a.speed, turn=a.turn, ms=a.ms)
     if a.cmd == "mode":

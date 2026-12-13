@@ -118,10 +118,27 @@ class Helper:
             return {"camera": "off"}
         if cmd == "go-to":
             return await r.go_to(room=a.get("room"), x=a.get("x"), y=a.get("y"))
+        if cmd == "approach":
+            return await r.approach(
+                room=a.get("room"),
+                x=a.get("x"),
+                y=a.get("y"),
+                stop_at_mm=a.get("stop_at_mm", 1000),
+                step_mm=a.get("step_mm"),
+                max_hops=a.get("max_hops", 12),
+            )
+        if cmd == "vantage-points":
+            return await r.vantage_points(
+                a.get("room"),
+                max_points=a.get("max_points", 3),
+                min_spacing_mm=a.get("min_spacing_mm", 1800),
+            )
         if cmd == "move":
             return await r.move(a["speed"], a.get("turn", 0.0), a.get("ms", 1000))
         if cmd == "stop":
             return await r.stop()
+        if cmd == "cancel":
+            return await r.cancel()
         if cmd == "dock":
             return await r.dock()
         if cmd == "mode":

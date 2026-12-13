@@ -7,6 +7,7 @@ Credentials are read from the private files in config.HOME, never from arguments
 from __future__ import annotations
 
 import asyncio
+from asyncio import FIRST_COMPLETED
 import fractions
 import hashlib
 import io
@@ -45,6 +46,12 @@ JOB_COMMANDS = {"app_goto_target", "app_zoned_clean", "app_segment_clean", "app_
 JOB_GRACE_S = 30  # allow time for a new job to appear in status
 _CLOCK_START = time.monotonic()
 DONE_STATES = {"idle", "charging", "charging_complete", "paused", "error", "charging_problem", "device_offline", "locked"}
+CLEAN_JOB_STATES = {"idle", "charging", "charging_complete"}
+JOB_TEARDOWN_TIMEOUT_S = 10.0
+JOB_TEARDOWN_POLL_S = 0.5
+APPROACH_HOP_TIMEOUT_S = 120.0
+APPROACH_POLL_S = 1.0
+APPROACH_START_GRACE_S = 5.0
 
 
 def _read_pattern() -> str:
@@ -635,8 +642,10 @@ class Robot:
                 return seg
         return None
 
-    def _room_target(self, md, seg: int) -> tuple[int, int]:  # noqa: ANN001
-        """A floor point well inside the room, found from the room's colour on the rendered map."""
+    @staticmethod
+    def _room_floor_pixels(md, seg: int) -> tuple[Any, Any, int, int, tuple[int, int, int], list[tuple[int, int]]]:  # noqa: ANN001
+        if not md.rooms or seg not in md.rooms:
+            raise ValueError(f"Room {seg} has no geometry on the current map.")
         room = md.rooms[seg]
         dims = md.image.dimensions
         img = md.image.data.convert("RGB")
@@ -645,10 +654,19 @@ class Robot:
         x0, x1 = sorted((int(ax), int(bx)))
         y0, y1 = sorted((int(ay), int(by)))
         px = img.load()
-        inside = [(x, y) for x in range(x0, x1 + 1, 2) for y in range(y0, y1 + 1, 2)
+        stride = 2 if dims.scale >= 2 else 1
+        inside = [(x, y) for x in range(x0, x1 + 1, stride) for y in range(y0, y1 + 1, stride)
                   if 0 <= x < img.width and 0 <= y < img.height]
-        room_colour = Counter(px[x, y] for x, y in inside if mapviz._is_floor(px[x, y])).most_common(1)[0][0]
+        counts = Counter(px[x, y] for x, y in inside if mapviz._is_floor(px[x, y]))
+        if not counts:
+            raise RuntimeError(f"No open floor found in room {seg}.")
+        room_colour = counts.most_common(1)[0][0]
         pts = [(x, y) for x, y in inside if px[x, y] == room_colour]
+        return dims, px, img.width, img.height, room_colour, pts
+
+    def _room_target(self, md, seg: int) -> tuple[int, int]:  # noqa: ANN001
+        """A floor point well inside the room, found from the room's colour on the rendered map."""
+        dims, px, width, height, room_colour, pts = self._room_floor_pixels(md, seg)
         step = max(2, int(dims.scale * 6))  # about 30 cm of clearance
 
         def clear(x: int, y: int) -> int:
@@ -656,7 +674,7 @@ class Robot:
             while r < 60:
                 r += step
                 ring = [(x + r, y), (x - r, y), (x, y + r), (x, y - r)]
-                if any(not (0 <= u < img.width and 0 <= v < img.height) or px[u, v] != room_colour for u, v in ring):
+                if any(not (0 <= u < width and 0 <= v < height) or px[u, v] != room_colour for u, v in ring):
                     break
             return r
 
@@ -664,6 +682,152 @@ class Robot:
         cy = sum(p[1] for p in pts) / len(pts)
         best = max(pts[:: max(1, len(pts) // 1500)], key=lambda p: clear(*p) * 1000 - math.hypot(p[0] - cx, p[1] - cy))
         return mapviz.to_mm(dims, best[0], best[1])
+
+    @staticmethod
+    def _is_floor_mm(dims, px, width: int, height: int, x_mm: float, y_mm: float) -> bool:  # noqa: ANN001
+        u, v = mapviz.to_px(dims, x_mm, y_mm)
+        iu, iv = int(round(u)), int(round(v))
+        return 0 <= iu < width and 0 <= iv < height and mapviz._is_floor(px[iu, iv])
+
+    @classmethod
+    def _floor_clearance_mm(cls, dims, px, width: int, height: int, cx: float, cy: float) -> int:  # noqa: ANN001
+        if not cls._is_floor_mm(dims, px, width, height, cx, cy):
+            return 0
+        clearance = 50
+        for rad in (100, 150, 200, 250, 300):
+            for deg in range(0, 360, 45):
+                a = math.radians(deg)
+                if not cls._is_floor_mm(dims, px, width, height, cx + rad * math.cos(a), cy + rad * math.sin(a)):
+                    return clearance
+            clearance = rad
+        return clearance
+
+    @classmethod
+    def _pick_standoff_point(
+        cls,
+        md,  # noqa: ANN001
+        tx: int,
+        ty: int,
+        rx: int,
+        ry: int,
+        radius_mm: int,
+    ) -> tuple[int, int]:
+        """Pick an open-floor standoff point at ~radius_mm from (tx, ty) along the ray toward (rx, ry)."""
+        base_angle = math.atan2(ry - ty, rx - tx)
+        direct = (round(tx + radius_mm * math.cos(base_angle)), round(ty + radius_mm * math.sin(base_angle)))
+        image = getattr(md, "image", None)
+        if image is None or getattr(image, "data", None) is None or getattr(image, "dimensions", None) is None:
+            return direct
+        dims = image.dimensions
+        img = image.data.convert("RGB")
+        px = img.load()
+        width, height = img.width, img.height
+
+        offsets = [0]
+        for deg in range(10, 180, 10):
+            offsets.extend((deg, -deg))
+        offsets.append(180)
+
+        radii = [radius_mm]
+        for delta in (150, -150):
+            r_alt = radius_mm + delta
+            if 300 <= r_alt <= 2500 and r_alt not in radii:
+                radii.append(r_alt)
+
+        best_fallback: tuple[tuple[int, int, int], tuple[int, int]] | None = None
+        for r_idx, rad in enumerate(radii):
+            for deg in offsets:
+                angle = base_angle + math.radians(deg)
+                cx = round(tx + rad * math.cos(angle))
+                cy = round(ty + rad * math.sin(angle))
+                clr = cls._floor_clearance_mm(dims, px, width, height, cx, cy)
+                if clr >= 200:
+                    return cx, cy
+                if clr > 0:
+                    rank = (clr, -r_idx, -abs(deg))
+                    if best_fallback is None or rank > best_fallback[0]:
+                        best_fallback = (rank, (cx, cy))
+        if best_fallback is not None:
+            return best_fallback[1]
+        raise RuntimeError("No open-floor standoff point found near target.")
+
+    def _room_vantage_points(
+        self,
+        md,  # noqa: ANN001
+        seg: int,
+        max_points: int = 3,
+        min_spacing_mm: int = 1800,
+    ) -> list[tuple[int, int, int]]:
+        """Pick 1..max_points well-spaced, high-clearance open-floor vantage coordinates in a room."""
+        dims, px, width, height, room_colour, pts = self._room_floor_pixels(md, seg)
+        step = max(1, int(round(dims.scale * 2)))  # ~100 mm per clearance step
+        max_r = max(12, int(round(dims.scale * 30)))  # up to ~1500 mm
+
+        def clearance_mm(x: int, y: int) -> int:
+            cleared = 0
+            r = step
+            while r <= max_r:
+                diag = max(1, round(r * 0.7071))
+                ring = (
+                    (x + r, y), (x - r, y), (x, y + r), (x, y - r),
+                    (x + diag, y + diag), (x + diag, y - diag),
+                    (x - diag, y + diag), (x - diag, y - diag),
+                )
+                if any(not (0 <= u < width and 0 <= v < height) or px[u, v] != room_colour for u, v in ring):
+                    break
+                cleared = r
+                r += step
+            return round(cleared / dims.scale * 50)
+
+        sample = pts[:: max(1, len(pts) // 1500)]
+        scored: list[tuple[int, int, int]] = []
+        for x_px, y_px in sample:
+            x_mm, y_mm = mapviz.to_mm(dims, x_px, y_px)
+            scored.append((x_mm, y_mm, clearance_mm(x_px, y_px)))
+
+        cx = sum(p[0] for p in scored) / len(scored)
+        cy = sum(p[1] for p in scored) / len(scored)
+
+        candidates = [p for p in scored if p[2] >= 250]
+        if not candidates:
+            candidates = [p for p in scored if p[2] >= 150] or [p for p in scored if p[2] > 0] or scored
+
+        first = max(candidates, key=lambda p: (p[2], -math.hypot(p[0] - cx, p[1] - cy)))
+        selected = [first]
+        while len(selected) < max_points:
+            eligible = [
+                p for p in candidates
+                if all(math.hypot(p[0] - s[0], p[1] - s[1]) >= min_spacing_mm for s in selected)
+            ]
+            if not eligible:
+                break
+            nxt = max(
+                eligible,
+                key=lambda p: (
+                    min(p[2], 600) * 1.5 + min(math.hypot(p[0] - s[0], p[1] - s[1]) for s in selected),
+                    p[2],
+                ),
+            )
+            selected.append(nxt)
+        return selected
+
+    async def vantage_points(self, room: str, max_points: int = 3, min_spacing_mm: int = 1800) -> dict[str, Any]:
+        """Pick 1..max_points well-spaced, high-clearance open-floor vantage coordinates in a room."""
+        if not room or not isinstance(room, str):
+            raise ValueError("Give a room name.")
+        if isinstance(max_points, bool) or type(max_points) is not int or not 1 <= max_points <= 8:
+            raise ValueError("max_points must be between 1 and 8.")
+        if isinstance(min_spacing_mm, bool) or type(min_spacing_mm) not in (int, float) or not 300 <= min_spacing_mm <= 6000:
+            raise ValueError("min_spacing_mm must be between 300 and 6000.")
+        snap = await self._fresh_map()
+        seg = self.resolve_room(room, snap.rooms)
+        pts = await asyncio.to_thread(self._room_vantage_points, snap.data, seg, max_points, int(min_spacing_mm))
+        return {
+            "room": self._room_name(snap.rooms, seg),
+            "segment": seg,
+            "min_spacing_mm": int(min_spacing_mm),
+            "points": [{"x": x, "y": y, "clearance_mm": clr} for x, y, clr in pts],
+        }
 
     # ---- status ----------------------------------------------------------
     async def status(self) -> dict[str, Any]:
@@ -765,6 +929,95 @@ class Robot:
             await self._control_write("app_rc_end")
             await asyncio.sleep(0.5)
 
+    async def _wait_interruptible(self, delay: float, generation: int) -> None:
+        self._check_move(generation)
+        try:
+            async with asyncio.timeout(delay):
+                await self._interrupt.wait()
+        except TimeoutError:
+            pass
+        self._check_move(generation)
+
+    async def _refresh_interruptible(self, generation: int) -> None:
+        self._check_move(generation)
+        refresh = asyncio.create_task(self._refresh_job_state())
+        stopped = asyncio.create_task(self._interrupt.wait())
+        try:
+            await asyncio.wait({refresh, stopped}, return_when=FIRST_COMPLETED)
+            self._check_move(generation)
+            await refresh
+        finally:
+            for task in (refresh, stopped):
+                if not task.done():
+                    task.cancel()
+                task.add_done_callback(_observe)
+
+    async def _pace_after_cloud_read(self, generation: int, prev_cloud_last: float) -> None:
+        if self.cloud._last == prev_cloud_last:
+            return
+        self.cloud.check()
+        earliest = max(self.cloud._last + 1.5, self.cloud._map + 5)
+        gap = earliest - self.cloud.clock()
+        if gap <= 0:
+            return
+        wait = asyncio.create_task(self.cloud.sleep(gap))
+        stopped = asyncio.create_task(self._interrupt.wait())
+        try:
+            await asyncio.wait({wait, stopped}, return_when=FIRST_COMPLETED)
+            self._check_move(generation)
+            await wait
+        finally:
+            for task in (wait, stopped):
+                if not task.done():
+                    task.cancel()
+                task.add_done_callback(_observe)
+
+    async def _ensure_clean_job_state(
+        self,
+        *,
+        timeout_s: float = JOB_TEARDOWN_TIMEOUT_S,
+        poll_s: float = JOB_TEARDOWN_POLL_S,
+    ) -> str:
+        """Exit manual mode and abort any paused/active job before starting a new job.
+
+        Must be called while holding self._lock. Fails closed without dispatching any
+        new job if status refresh, app_stop, or post-stop confirmation fails.
+        """
+        generation = self.control_generation
+        self._check_move(generation)
+        await self._end_manual()
+        self._check_move(generation)
+        prev_cloud_last = self.cloud._last
+        await self._refresh_interruptible(generation)
+        self._check_move(generation)
+        state = self.v1.status.state_name
+        if state in CLEAN_JOB_STATES:
+            await self._pace_after_cloud_read(generation, prev_cloud_last)
+            return state
+        if state is None:
+            raise RuntimeError("Cannot confirm robot state before starting a job.")
+        await self._pace_after_cloud_read(generation, prev_cloud_last)
+        reply = await self._send("app_stop")
+        if reply not in ({}, ["ok"], "ok"):
+            raise RuntimeError("app_stop unconfirmed: unexpected robot reply.")
+        try:
+            async with asyncio.timeout(timeout_s):
+                while True:
+                    self._check_move(generation)
+                    prev_cloud_last = self.cloud._last
+                    await self._refresh_interruptible(generation)
+                    self._check_move(generation)
+                    state = self.v1.status.state_name
+                    if state in CLEAN_JOB_STATES:
+                        self._job_until = float("-inf")
+                        await self._pace_after_cloud_read(generation, prev_cloud_last)
+                        return state
+                    await self._wait_interruptible(poll_s, generation)
+        except TimeoutError:
+            raise RuntimeError(
+                f"Robot did not reach a clean state after app_stop (last state: {self.v1.status.state_name})."
+            ) from None
+
     async def _target_map(self) -> Snapshot:
         # Leave manual mode before reading coordinates. Release the controls
         # during the read and reject the result if another command intervenes.
@@ -776,20 +1029,161 @@ class Robot:
             raise RuntimeError("Robot changed during map lookup.")
         return snap
 
+    async def _approach_map(self, generation: int) -> Snapshot:
+        async with self._lock:
+            self._check_move(generation)
+            await self._end_manual()
+            await self._refresh_interruptible(generation)
+            map_gen = self._generation
+        snap = await self._fresh_map()
+        self._check_move(generation)
+        if map_gen != snap.generation:
+            raise RuntimeError("Robot changed during map lookup.")
+        return snap
+
+    async def _wait_for_arrival(
+        self,
+        generation: int,
+        *,
+        timeout_s: float = APPROACH_HOP_TIMEOUT_S,
+        poll_s: float = APPROACH_POLL_S,
+        start_grace_s: float = APPROACH_START_GRACE_S,
+    ) -> None:
+        busy_seen = False
+        elapsed = 0.0
+        try:
+            async with asyncio.timeout(timeout_s):
+                while True:
+                    self._check_move(generation)
+                    await self._refresh_interruptible(generation)
+                    self._check_move(generation)
+                    state = self.v1.status.state_name
+                    if state not in DONE_STATES:
+                        busy_seen = True
+                    elif state in CLEAN_JOB_STATES:
+                        if busy_seen or elapsed >= start_grace_s:
+                            self._job_until = float("-inf")
+                            return
+                    else:
+                        raise RuntimeError(f"Approach interrupted by robot state: {state}.")
+                    await self._wait_interruptible(poll_s, generation)
+                    elapsed += poll_s
+        except TimeoutError:
+            raise RuntimeError("Timed out waiting for robot to reach standoff.") from None
+
     async def go_to(self, room: str | None = None, x: int | None = None, y: int | None = None) -> dict[str, Any]:
         snap = await self._target_map() if room else None
         if snap:
             seg = self.resolve_room(room, snap.rooms)
             x, y = await asyncio.to_thread(self._room_target, snap.data, seg)
+        if x is None or y is None:
+            raise ValueError("Give a room name, or both x and y.")
         async with self._lock:
             if snap:
                 self._check_target(snap)
-            else:
-                await self._end_manual()
-            if x is None or y is None:
-                raise ValueError("Give a room name, or both x and y.")
+            await self._ensure_clean_job_state()
             result = await self._send("app_goto_target", [int(x), int(y)])
             return {"target": {"x": int(x), "y": int(y)}, "robot_reply": result}
+
+    async def approach(
+        self,
+        room: str | None = None,
+        x: int | None = None,
+        y: int | None = None,
+        stop_at_mm: int = 1000,
+        step_mm: int | None = None,
+        max_hops: int = 12,
+    ) -> dict[str, Any]:
+        """Glide smoothly in one native LiDAR move (or optional bounded hops) to an open-floor standoff point."""
+        if not room and (x is None or y is None):
+            raise ValueError("Give a room name, or both x and y.")
+        if isinstance(stop_at_mm, bool) or type(stop_at_mm) not in (int, float) or not 300 <= stop_at_mm <= 2500:
+            raise ValueError("stop_at_mm must be between 300 and 2500.")
+        stop_at_mm = int(stop_at_mm)
+        if step_mm is not None:
+            if isinstance(step_mm, bool) or type(step_mm) not in (int, float) or not 200 <= step_mm <= 2000:
+                raise ValueError("step_mm must be between 200 and 2000.")
+            step_mm = int(step_mm)
+        if isinstance(max_hops, bool) or type(max_hops) is not int or not 1 <= max_hops <= 25:
+            raise ValueError("max_hops must be between 1 and 25.")
+
+        generation = self.control_generation
+        self._check_move(generation)
+        snap = await self._approach_map(generation)
+        pos = snap.data.vacuum_position
+        if not pos:
+            raise RuntimeError("No current position available.")
+        if room:
+            seg = self.resolve_room(room, snap.rooms)
+            tx, ty = await asyncio.to_thread(self._room_target, snap.data, seg)
+        else:
+            tx, ty = int(x), int(y)
+
+        rx, ry = int(round(pos.x)), int(round(pos.y))
+        remaining = math.hypot(tx - rx, ty - ry)
+        if remaining <= stop_at_mm:
+            return {
+                "arrived_standoff": True,
+                "hops_executed": 0,
+                "remaining_mm": round(remaining),
+                "target": {"x": tx, "y": ty},
+                "standoff": {"x": rx, "y": ry},
+                "position": {"x": pos.x, "y": pos.y, "heading": pos.a},
+                "map_fresh": bool(snap.stationary and snap.generation == self._generation and self._stationary()),
+            }
+
+        sx, sy = await asyncio.to_thread(self._pick_standoff_point, snap.data, tx, ty, rx, ry, stop_at_mm)
+        hops_executed = 0
+        arrived = False
+        hop_limit = 1 if step_mm is None else max_hops
+
+        for _ in range(hop_limit):
+            self._check_move(generation)
+            if step_mm is None:
+                wx, wy = sx, sy
+            else:
+                dist_to_standoff = math.hypot(sx - rx, sy - ry)
+                if dist_to_standoff <= step_mm or remaining - step_mm <= stop_at_mm:
+                    wx, wy = sx, sy
+                else:
+                    frac = step_mm / dist_to_standoff
+                    wx = round(rx + (sx - rx) * frac)
+                    wy = round(ry + (sy - ry) * frac)
+
+            async with self._lock:
+                self._check_move(generation)
+                self._check_target(snap)
+                await self._ensure_clean_job_state()
+                self._check_move(generation)
+                await self._send("app_goto_target", [int(wx), int(wy)])
+
+            hops_executed += 1
+            await self._wait_for_arrival(generation)
+            snap = await self._fresh_map()
+            self._check_move(generation)
+            pos = snap.data.vacuum_position
+            if not pos:
+                raise RuntimeError("No current position available after arrival.")
+            rx, ry = int(round(pos.x)), int(round(pos.y))
+            remaining = math.hypot(tx - rx, ty - ry)
+            standoff_err = math.hypot(sx - rx, sy - ry)
+            if (wx, wy) == (sx, sy):
+                if remaining <= stop_at_mm + 250 or standoff_err <= 350:
+                    arrived = True
+                break
+            if remaining <= stop_at_mm:
+                arrived = True
+                break
+
+        return {
+            "arrived_standoff": arrived,
+            "hops_executed": hops_executed,
+            "remaining_mm": round(remaining),
+            "target": {"x": tx, "y": ty},
+            "standoff": {"x": sx, "y": sy},
+            "position": {"x": pos.x, "y": pos.y, "heading": pos.a},
+            "map_fresh": bool(snap.stationary and snap.generation == self._generation and self._stationary()),
+        }
 
     async def move(self, speed: float, turn: float = 0.0, ms: int = 1000, *,
                    control_generation: int | None = None, steering=None) -> dict[str, Any]:
@@ -887,6 +1281,32 @@ class Robot:
         finally:
             self._lock.release()
 
+    async def cancel(self) -> dict[str, Any]:
+        """Explicitly abort a paused or active job without docking."""
+        self._interrupt_moves()
+        generation = self.control_generation
+        cancelled = False
+        while True:
+            try:
+                await self._lock.acquire()
+                break
+            except asyncio.CancelledError:
+                cancelled = True
+        try:
+            if self._rc_active:
+                await self._control_write("app_rc_end", generation=generation)
+            reply = await self._control_write("app_stop", generation=generation)
+            self._needs_stop = False
+            await self._refresh_job_state()
+            state = self.v1.status.state_name
+            if state in CLEAN_JOB_STATES:
+                self._job_until = float("-inf")
+            if cancelled:
+                raise asyncio.CancelledError
+            return {"cancelled": state in CLEAN_JOB_STATES, "state": state, "robot_reply": reply}
+        finally:
+            self._lock.release()
+
     async def dock(self) -> dict[str, Any]:
         async with self._lock:
             await self._end_manual()
@@ -895,9 +1315,10 @@ class Robot:
     # ---- cleaning --------------------------------------------------------
     async def clean_room(self, room: str, repeats: int = 1) -> dict[str, Any]:
         snap = await self._target_map()
+        seg = self.resolve_room(room, snap.rooms)
         async with self._lock:
             self._check_target(snap)
-            seg = self.resolve_room(room, snap.rooms)
+            await self._ensure_clean_job_state()
             await self._send("app_segment_clean", [{"segments": [seg], "repeat": max(1, min(3, repeats))}])
             return {"cleaning_room": seg}
 
@@ -910,8 +1331,7 @@ class Robot:
         async with self._lock:
             if snapshot:
                 self._check_target(snapshot)
-            else:
-                await self._end_manual()
+            await self._ensure_clean_job_state()
             reply = await self._send("app_zoned_clean", [[xa, ya, xb, yb, max(1, min(3, repeats))]])
             return {"zone": [xa, ya, xb, yb], "repeats": repeats, "robot_reply": reply}
 
@@ -927,7 +1347,7 @@ class Robot:
     async def spot(self) -> dict[str, Any]:
         """Roborock's built-in spot clean around the robot."""
         async with self._lock:
-            await self._end_manual()
+            await self._ensure_clean_job_state()
             return {"robot_reply": await self._send("app_spot")}
 
     async def coverage(self, x0: float, y0: float, x1: float, y1: float) -> tuple[bytes, dict[str, Any]]:
