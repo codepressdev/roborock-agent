@@ -7,6 +7,7 @@ HOME = pathlib.Path(os.environ.get("ROBOROCK_AGENT_HOME", pathlib.Path.home() / 
 AUTH_FILE = HOME / "auth.json"
 CAMERA_FILE = HOME / "camera.env"
 NAMES_FILE = HOME / "names.json"
+CALIBRATION_FILE = HOME / "calibration.json"
 CACHE_FILE = HOME / "device_cache.pickle"
 OUT_DIR = HOME / "out"
 RUN_DIR = HOME / "run"
@@ -101,6 +102,7 @@ def sheet_directory(*, restart: bool = False) -> pathlib.Path:
     directory.mkdir(mode=0o700, exist_ok=True)
     directory.chmod(0o700)
     if restart:
-        for path in directory.glob("sheet-*"):
-            path.unlink(missing_ok=True)
+        for pattern in ("sheet-*", "spot-*", "scan-*", "crop-*"):
+            for path in directory.glob(pattern):
+                path.unlink(missing_ok=True)
     return directory

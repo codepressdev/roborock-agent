@@ -27,7 +27,7 @@ from roborock.devices.device_manager import UserParams
 from roborock.devices.file_cache import FileCache
 from roborock.roborock_typing import RoborockCommand as C
 
-from . import config, mapviz
+from . import config, mapviz, projection, spot
 from .config import AUTH_FILE, CACHE_FILE, CAMERA_FILE, NAMES_FILE, RUN_DIR
 from .frames import AUTHORITY_S, FRESH_S, History, Permission
 from .transport import AgentChannel, CloudBusy, Scheduler, device_manager
@@ -52,6 +52,11 @@ JOB_TEARDOWN_POLL_S = 0.5
 APPROACH_HOP_TIMEOUT_S = 120.0
 APPROACH_POLL_S = 1.0
 APPROACH_START_GRACE_S = 5.0
+SPOT_SCAN_SETTLE_S = 0.4
+SPOT_SCAN_TURN_DEG_S = 45.0
+SPOT_SCAN_FAST_TURN_DEG_S = 60.0
+MAX_INSPECTIONS = 8
+MAX_PHOTO_BYTES = 20 * 1024 * 1024
 
 
 def _read_pattern() -> str:
@@ -266,6 +271,31 @@ class Camera:
         self._jpeg_cache = (self.frame_no, buf.getvalue())
         return self._jpeg_cache[1]
 
+    def native_image(self):  # noqa: ANN201
+        """Thread-safe native-resolution RGB PIL.Image copy of the newest camera frame."""
+        frame = self._latest
+        if frame is None:
+            raise RuntimeError("No camera frame available.")
+        self.last_used = time.monotonic()
+        if hasattr(frame, "planes") and hasattr(frame, "format"):
+            from av import VideoFrame
+
+            if isinstance(frame, VideoFrame):
+                if frame.width > 4096 or frame.height > 4096 or frame.width * frame.height > 4096 * 2160:
+                    raise ValueError("Unsupported video size.")
+                private = VideoFrame(frame.width, frame.height, frame.format.name)
+                for src, dst in zip(frame.planes, private.planes, strict=True):
+                    if src.line_size == dst.line_size:
+                        dst.update(src)
+                    else:
+                        a, b = memoryview(src), memoryview(dst)
+                        n = min(src.line_size, dst.line_size)
+                        for y in range(src.height):
+                            i, j = y * src.line_size, y * dst.line_size
+                            b[j:j + n] = a[i:i + n]
+                return private.to_image().convert("RGB")
+        return frame.to_image().convert("RGB")
+
     async def close_local(self) -> None:
         self.history.end()
         if self._reader:
@@ -301,6 +331,27 @@ class Snapshot:
     stationary: bool = False
 
 
+@dataclass(frozen=True)
+class HeadingRecord:
+    heading_index: int
+    heading_deg: float
+    image_size: tuple[int, int]
+
+
+@dataclass(frozen=True)
+class SpotInspection:
+    inspection_id: str
+    kind: str
+    captured_at: float
+    generation: int
+    control_generation: int
+    position_epoch: int
+    pose_x_mm: float
+    pose_y_mm: float
+    base_heading_deg: float
+    headings: tuple[HeadingRecord, ...]
+
+
 class MoveInterrupted(RuntimeError):
     """The helper withdrew a manual request, possibly after sending it."""
 
@@ -316,7 +367,7 @@ class Robot:
         self._seq = 0
         self._lock = asyncio.Lock()
         self._control_generation = 0
-        self._steering = self._needs_stop = False
+        self._steering = self._needs_stop = self._scanning = False
         self._observations = self._observation_epoch = self._read_number = 0
         self._position_epoch = 0
         self._last_control_at = float("-inf")
@@ -348,6 +399,9 @@ class Robot:
         self._map_task: asyncio.Task | None = None
         self._watch_task: asyncio.Task | None = None
         self._map_retry = 0.0
+        self._spot_store = spot.SpotStore()
+        self._inspections: dict[str, SpotInspection] = {}
+        self._inspection_order: deque[str] = deque()
 
     async def start(self) -> None:
         auth = json.loads(AUTH_FILE.read_text())
@@ -373,6 +427,9 @@ class Robot:
         self._closing = True
         self._revoke_remote()
         self.end_observation()
+        self._spot_store.clear()
+        self._inspections.clear()
+        self._inspection_order.clear()
         self._interrupt_moves()
         tasks = [t for t in (self._idle_task, self._startup, self._watch_task, self._map_task) if t]
         for task in tasks:
@@ -1542,7 +1599,7 @@ class Robot:
         control, movement, generation = self.control_generation, self._generation, self.camera_generation
         self.validate_steer(speed, turn, ms, source)
         self._check_move(control)
-        if self._needs_stop or self._lock.locked() or self._steering or self._observations or not self.camera:
+        if self._needs_stop or self._lock.locked() or self._steering or self._scanning or self._observations or not self.camera:
             raise RuntimeError("Steering unavailable.")
         cam = self.camera
         h = cam.history
@@ -1615,6 +1672,291 @@ class Robot:
         finally:
             self._steering = False
             h.burst = None
+
+    def _is_map_fresh(self) -> bool:
+        snap = self.snapshot
+        if snap is None or not snap.data.vacuum_position:
+            return False
+        age = time.monotonic() - snap.captured
+        return bool(snap.stationary and snap.generation == self._generation and 0 <= age <= 15 and self._stationary())
+
+    def _record_inspection(self, record: SpotInspection) -> None:
+        self._inspections[record.inspection_id] = record
+        self._inspection_order.append(record.inspection_id)
+        while len(self._inspection_order) > MAX_INSPECTIONS:
+            evicted = self._inspection_order.popleft()
+            self._inspections.pop(evicted, None)
+
+    @staticmethod
+    def _validate_photo_bytes(photo_bytes: bytes | None) -> bytes | None:
+        if photo_bytes is None:
+            return None
+        if not isinstance(photo_bytes, (bytes, bytearray)):
+            raise ValueError("photo_bytes must be raw image bytes.")
+        if not photo_bytes or len(photo_bytes) > MAX_PHOTO_BYTES:
+            raise ValueError("Reference photo is empty or exceeds maximum allowed size.")
+        return bytes(photo_bytes)
+
+    async def spot_inspect(self, photo_bytes: bytes | None = None) -> dict[str, Any]:
+        """Capture a stationary native-res frame + fresh map pose and return annotated overview + 1:1 ROI crops."""
+        if self._closing or self._steering or self._scanning:
+            raise RuntimeError("Robot is busy.")
+        if self.camera is None:
+            raise RuntimeError("Camera unavailable.")
+        photo = self._validate_photo_bytes(photo_bytes)
+        model = projection.load_camera_model()
+
+        # Verify stationary state BEFORE touching the camera preview.
+        self.cloud.check()
+        await self._refresh_job_state()
+        if not self._stationary():
+            raise RuntimeError("Robot must be stationary (idle, paused, or charging) for spot-inspect.")
+
+        snap = await self._fresh_map()
+        pos = snap.data.vacuum_position
+        if not pos or not snap.stationary or not self._stationary():
+            raise RuntimeError("Fresh stationary map pose unavailable for spot-inspect.")
+        pose_x, pose_y = float(pos.x), float(pos.y)
+        heading_deg = float(pos.a if pos.a is not None else 0.0)
+
+        cam_gen = self.camera_generation
+        await self.ensure_camera(explicit=True, generation=cam_gen)
+        if not self.camera_current(cam_gen) or not self.camera.is_open:
+            raise RuntimeError("Camera unavailable.")
+        if not self._stationary() or snap.generation != self._generation:
+            raise RuntimeError("Robot moved during spot-inspect.")
+
+        frame_img = await asyncio.to_thread(self.camera.native_image)
+        if not self.camera_current(cam_gen) or snap.generation != self._generation or not self._stationary():
+            raise RuntimeError("Camera or robot state changed during spot-inspect.")
+
+        result = await asyncio.to_thread(
+            spot.run_inspect,
+            frame_img,
+            model,
+            pose_x,
+            pose_y,
+            heading_deg,
+            self._spot_store,
+            photo_bytes=photo,
+        )
+        inspection_id = secrets.token_hex(8)
+        self._record_inspection(
+            SpotInspection(
+                inspection_id=inspection_id,
+                kind="inspect",
+                captured_at=time.monotonic(),
+                generation=self._generation,
+                control_generation=self.control_generation,
+                position_epoch=self._position_epoch,
+                pose_x_mm=pose_x,
+                pose_y_mm=pose_y,
+                base_heading_deg=heading_deg,
+                headings=(HeadingRecord(0, heading_deg, (frame_img.width, frame_img.height)),),
+            )
+        )
+        return {
+            "inspection_id": inspection_id,
+            **result,
+            "pose": {"x": pos.x, "y": pos.y, "heading": heading_deg},
+            "map_fresh": self._is_map_fresh(),
+        }
+
+    async def spot_scan(self, headings: int = 4, photo_bytes: bytes | None = None) -> dict[str, Any]:
+        """Rotate smoothly in place (speed=0) across 2..6 stationary headings, exiting manual mode cleanly."""
+        if isinstance(headings, bool) or type(headings) is not int or not 2 <= headings <= 6:
+            raise ValueError("headings must be an integer between 2 and 6.")
+        if self._closing or self._steering or self._scanning or self._needs_stop:
+            raise RuntimeError("Robot is busy.")
+        if self.camera is None:
+            raise RuntimeError("Camera unavailable.")
+        photo = self._validate_photo_bytes(photo_bytes)
+        model = projection.load_camera_model()
+
+        generation = self.control_generation
+        self._check_move(generation)
+
+        # Verify stationary state BEFORE touching the camera preview or entering manual mode.
+        self.cloud.check()
+        await self._refresh_job_state()
+        self._check_move(generation)
+        if not self._stationary():
+            raise RuntimeError("Robot must be stationary (idle, paused, or charging) for spot-scan.")
+
+        snap = await self._fresh_map()
+        self._check_move(generation)
+        pos = snap.data.vacuum_position
+        if not pos or not snap.stationary or not self._stationary():
+            raise RuntimeError("Fresh stationary map pose unavailable for spot-scan.")
+        pose_x, pose_y = float(pos.x), float(pos.y)
+        heading_0 = float(pos.a if pos.a is not None else 0.0)
+
+        cam_gen = self.camera_generation
+        await self.ensure_camera(explicit=True, generation=cam_gen)
+        self._check_move(generation)
+        if not self.camera_current(cam_gen) or not self.camera.is_open:
+            raise RuntimeError("Camera unavailable.")
+
+        step_deg = 360.0 / headings
+        turn_deg_s = SPOT_SCAN_FAST_TURN_DEG_S if step_deg > 135.0 else SPOT_SCAN_TURN_DEG_S
+        step_ms = round(step_deg / turn_deg_s * 1000.0)
+
+        self._scanning = True
+        completed_rotations = False
+        raw_frames: list[tuple[int, Any]] = []
+        try:
+            img0 = await asyncio.to_thread(self.camera.native_image)
+            raw_frames.append((0, img0))
+
+            for k in range(1, headings):
+                self._check_move(generation)
+                if not self.camera_current(cam_gen) or not self.camera.is_open:
+                    raise RuntimeError("Camera closed during spot-scan.")
+                await self.move(0.0, turn_deg_s, step_ms, control_generation=generation)
+                await self._manual_wait(generation, SPOT_SCAN_SETTLE_S)
+                if not self.camera_current(cam_gen) or not self.camera.is_open:
+                    raise RuntimeError("Camera closed during spot-scan.")
+                img_k = await asyncio.to_thread(self.camera.native_image)
+                raw_frames.append((k, img_k))
+
+            async with self._lock:
+                self._check_move(generation)
+                await self._end_manual()
+            completed_rotations = True
+        finally:
+            self._scanning = False
+            if self._rc_active and not self._end_failed:
+                try:
+                    async with self._lock:
+                        if self._rc_active and not self._end_failed:
+                            await self._control_write("app_rc_end")
+                except Exception:
+                    if completed_rotations:
+                        raise
+
+        # Reconcile headings with a fresh stationary map when available.
+        heading_reconciled = False
+        final_headings = [projection._wrap_deg(heading_0 + k * step_deg) for k in range(headings)]
+        try:
+            await self._refresh_job_state()
+            end_snap = await self._fresh_map()
+            end_pos = end_snap.data.vacuum_position
+            if end_pos is not None:
+                if math.hypot(float(end_pos.x) - pose_x, float(end_pos.y) - pose_y) <= 250.0:
+                    pose_x, pose_y = float(end_pos.x), float(end_pos.y)
+                if end_pos.a is not None:
+                    expected_final = projection._wrap_deg(heading_0 + (headings - 1) * step_deg)
+                    delta = projection.angle_diff_deg(float(end_pos.a), expected_final)
+                    if abs(delta) <= 25.0:
+                        final_headings = [
+                            projection._wrap_deg(heading_0 + k * step_deg + delta * (k / (headings - 1)))
+                            for k in range(headings)
+                        ]
+                        heading_reconciled = True
+        except Exception:
+            LOG.info("post-scan map refresh deferred")
+
+        framed = [(k, final_headings[k], img) for k, img in raw_frames]
+        result = await asyncio.to_thread(
+            spot.run_scan,
+            framed,
+            model,
+            pose_x,
+            pose_y,
+            self._spot_store,
+            photo_bytes=photo,
+        )
+        scan_id = secrets.token_hex(8)
+        heading_records = tuple(
+            HeadingRecord(k, final_headings[k], (img.width, img.height))
+            for k, img in raw_frames
+        )
+        self._record_inspection(
+            SpotInspection(
+                inspection_id=scan_id,
+                kind="scan",
+                captured_at=time.monotonic(),
+                generation=self._generation,
+                control_generation=self.control_generation,
+                position_epoch=self._position_epoch,
+                pose_x_mm=pose_x,
+                pose_y_mm=pose_y,
+                base_heading_deg=heading_0,
+                headings=heading_records,
+            )
+        )
+        return {
+            "inspection_id": scan_id,
+            "scan_id": scan_id,
+            **result,
+            "headings": [
+                {
+                    "heading_index": h.heading_index,
+                    "heading_deg": round(h.heading_deg, 2),
+                    "image_size": list(h.image_size),
+                }
+                for h in heading_records
+            ],
+            "pose": {"x": round(pose_x), "y": round(pose_y), "heading": round(heading_0, 2)},
+            "heading_reconciled": heading_reconciled,
+            "map_fresh": self._is_map_fresh(),
+        }
+
+    async def project_box(
+        self,
+        box: list[float] | tuple[float, float, float, float],
+        margin_mm: int = projection.DEFAULT_MARGIN_MM,
+        from_inspection: str | None = None,
+        heading_index: int | None = None,
+    ) -> dict[str, Any]:
+        """Project a verified camera pixel box onto world map mm and a padded clean-zone rectangle."""
+        model = projection.load_camera_model()
+
+        if from_inspection is not None:
+            if not isinstance(from_inspection, str) or from_inspection not in self._inspections:
+                raise ValueError("Unknown or expired inspection ID.")
+            record = self._inspections[from_inspection]
+            if record.generation != self._generation or record.position_epoch != self._position_epoch:
+                raise RuntimeError("Robot moved since inspection; re-run spot-inspect or spot-scan.")
+            if not self._is_map_fresh():
+                raise RuntimeError("Map pose is stale or robot is not stationary (map_fresh=false).")
+            idx = 0 if heading_index is None else heading_index
+            if isinstance(idx, bool) or type(idx) is not int or not 0 <= idx < len(record.headings):
+                raise ValueError(f"Invalid heading index: {heading_index!r}.")
+            hrec = record.headings[idx]
+            pose_x, pose_y, heading_deg = record.pose_x_mm, record.pose_y_mm, hrec.heading_deg
+            image_size = hrec.image_size
+        else:
+            if heading_index is not None and heading_index != 0:
+                raise ValueError("heading_index requires an inspection or scan ID (--from).")
+            if not self._is_map_fresh():
+                raise RuntimeError("Map pose is stale or robot is not stationary (map_fresh=false).")
+            pos = self.snapshot.data.vacuum_position
+            pose_x, pose_y = float(pos.x), float(pos.y)
+            heading_deg = float(pos.a if pos.a is not None else 0.0)
+            latest = self.camera._latest if self.camera else None
+            if latest is not None and hasattr(latest, "width") and hasattr(latest, "height"):
+                image_size = (int(latest.width), int(latest.height))
+            else:
+                image_size = model.image_size
+            idx = 0
+
+        proj = projection.project_box(
+            model,
+            box,
+            pose_x,
+            pose_y,
+            heading_deg,
+            image_size,
+            margin_mm=margin_mm,
+            allow_reapproach=False,
+        )
+        return {
+            **proj,
+            "pose": {"x": round(pose_x), "y": round(pose_y), "heading": round(heading_deg, 2)},
+            "heading_index": idx,
+            "map_fresh": True,
+        }
 
     async def look(self) -> bytes:
         generation = self.camera_generation

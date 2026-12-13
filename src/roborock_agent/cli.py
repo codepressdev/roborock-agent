@@ -7,24 +7,30 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import getpass
 import json
 import os
+import pathlib
 import subprocess
 import sys
 import time
 from typing import Any
 
-from . import config
+from . import config, projection
 
 
 # ---- talking to the helper ---------------------------------------------------
 async def _request(cmd: str, args: dict[str, Any]) -> dict[str, Any]:
     reader, writer = await asyncio.open_unix_connection(str(config.SOCKET), limit=2**24)
     request = {"cmd": cmd, "args": args.copy()}
-    if cmd in ("observe", "steer"):
+    if cmd in ("observe", "steer", "spot-inspect", "spot-scan", "project-box"):
         # Legacy helpers record args in Live even on an unknown command.
-        request["private"] = {k: request["args"].pop(k) for k in ("before", "from") if k in args}
+        request["private"] = {
+            k: request["args"].pop(k)
+            for k in ("before", "from", "photo_b64")
+            if k in args
+        }
     writer.write((json.dumps(request) + "\n").encode())
     await writer.drain()
     line = await reader.readline()
@@ -146,6 +152,56 @@ def cloud_setup(url: str | None, token_stdin: bool) -> None:
                       "file": str(config.CLOUD_FILE)}, indent=1))
 
 
+def _read_photo_b64(photo_path: str | None) -> str | None:
+    """Read a local reference photo in the CLI without ever passing its filesystem path to the helper."""
+    if not photo_path:
+        return None
+    p = pathlib.Path(photo_path).expanduser()
+    try:
+        data = p.read_bytes()
+    except OSError as exc:
+        sys.exit(f"Cannot read reference photo: {exc}")
+    if not data or len(data) > 20 * 1024 * 1024:
+        sys.exit("Reference photo must be non-empty and at most 20 MB.")
+    return base64.b64encode(data).decode("ascii")
+
+
+def calibrate_cmd(
+    points: list[str] | None,
+    width: int,
+    height: int,
+    verify: bool,
+    reset: bool,
+) -> None:
+    """Write, verify, or reset ~/.roborock-agent/calibration.json locally."""
+    try:
+        if reset:
+            if config.CALIBRATION_FILE.is_symlink():
+                raise projection.CalibrationError("Refusing to unlink a symlink calibration file.")
+            removed = config.CALIBRATION_FILE.exists()
+            config.CALIBRATION_FILE.unlink(missing_ok=True)
+            print(json.dumps({"calibrated": False, "reset": removed, "file": str(config.CALIBRATION_FILE)}, indent=1))
+            return
+        if points:
+            parsed = [projection.parse_calibration_pair(spec) for spec in points]
+            model = projection.save_calibration_points(parsed, image_size=(width, height))
+        else:
+            model = projection.load_camera_model()
+        hy = model.horizon_y()
+        print(json.dumps({
+            "calibrated": model.calibrated,
+            "source": model.source,
+            "file": str(config.CALIBRATION_FILE),
+            "image_size": list(model.image_size),
+            "horizon_y_px": round(hy, 2) if hy is not None else None,
+            "reprojection_error_mm": model.reprojection_error_mm,
+            "verified": bool(verify or points or model.calibrated),
+        }, indent=1))
+    except projection.CalibrationError as exc:
+        print(json.dumps({"error": f"CalibrationError: {exc}"}, indent=1))
+        sys.exit(1)
+
+
 # ---- argument parsing -------------------------------------------------------------
 def main() -> None:
     _main()
@@ -170,6 +226,23 @@ def _main() -> None:
     s.add_argument("--room", help="crop to one room")
     s.add_argument("--zone", nargs=4, type=float, metavar=("X0", "Y0", "X1", "Y1"), help="draw a zone")
     sub.add_parser("look", help="photo from the front camera (saved to a file)")
+    s = sub.add_parser("spot-inspect", help="stationary native-res frame, floor pre-screen, and 1:1 candidate crops")
+    s.add_argument("--photo", help="optional local reference photo to rank candidate crops against")
+    s = sub.add_parser("spot-scan", help="stationary 360-degree in-place pivot scan across 2..6 headings")
+    s.add_argument("--headings", type=int, default=4, help="number of headings around 360 deg (2..6, default 4)")
+    s.add_argument("--photo", help="optional local reference photo to rank candidate crops against")
+    s = sub.add_parser("project-box", help="project a camera pixel box onto world map mm and a clean-zone rectangle")
+    s.add_argument("box", nargs=4, type=float, metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"))
+    s.add_argument("--margin-mm", type=int, default=300, help="clean-zone margin in mm around footprint (default 300)")
+    s.add_argument("--from", dest="source", metavar="ID", help="inspection or scan ID from spot-inspect / spot-scan")
+    s.add_argument("--heading", dest="heading_index", type=int, default=None, help="heading index from spot-scan")
+    s = sub.add_parser("calibrate", help="write, verify, or reset camera-to-floor calibration.json")
+    s.add_argument("--points", nargs=4, metavar="U,V=FWD,LEFT",
+                   help="4 pixel-to-robot-floor-mm pairs, e.g. 400,500=500,200")
+    s.add_argument("--width", type=int, default=1280, help="reference camera image width (default 1280)")
+    s.add_argument("--height", type=int, default=720, help="reference camera image height (default 720)")
+    s.add_argument("--verify", action="store_true", help="verify existing calibration.json")
+    s.add_argument("--reset", action="store_true", help="remove calibration.json and revert to default profile")
     s = sub.add_parser("observe", help="read recent video as one labelled image")
     group = s.add_mutually_exclusive_group()
     group.add_argument("--wait", type=float, help="gather up to 6 seconds of new arrivals")
@@ -244,6 +317,8 @@ def _main() -> None:
         return names(a.action, a.nickname, a.room)
     if a.cmd == "cloud":
         return cloud_setup(a.url, a.token_stdin)
+    if a.cmd == "calibrate":
+        return calibrate_cmd(a.points, a.width, a.height, a.verify, a.reset)
     if a.cmd == "serve":
         from . import cloud
         return cloud.serve()
@@ -259,6 +334,13 @@ def _main() -> None:
         return
     if a.cmd == "observe":
         return call("observe", wait=a.wait, before=a.before, end=a.end or None)
+    if a.cmd == "spot-inspect":
+        return call("spot-inspect", photo_b64=_read_photo_b64(a.photo))
+    if a.cmd == "spot-scan":
+        return call("spot-scan", headings=a.headings, photo_b64=_read_photo_b64(a.photo))
+    if a.cmd == "project-box":
+        return call("project-box", box=a.box, margin_mm=a.margin_mm,
+                    heading=a.heading_index, **({"from": a.source} if a.source is not None else {}))
     if a.cmd == "steer":
         return call("steer", speed=a.speed, turn=a.turn, ms=a.ms, **{"from": a.source})
     if a.cmd == "map":
