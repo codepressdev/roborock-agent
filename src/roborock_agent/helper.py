@@ -208,6 +208,8 @@ class Helper:
         raise ValueError(f"Unknown command: {cmd}")
 
     async def run(self) -> None:
+        # Re-check a temp-dir socket location right before binding: never bind through a symlink.
+        config.prepare_socket_dir()
         config.SOCKET.unlink(missing_ok=True)
         try:
             try:

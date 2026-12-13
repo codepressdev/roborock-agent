@@ -567,7 +567,8 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
         resume.set()
         with self.assertRaisesRegex(RuntimeError, "Robot changed"):
             await target
-        self.assertEqual([op for _, mode, op in self.trace if mode == "local"],
+        # Status reads after the manual-mode warm-up are not motion; only the order of the rest matters here.
+        self.assertEqual([op for _, mode, op in self.trace if mode == "local" and op != C.GET_STATUS],
                          ["app_rc_start", "app_rc_move", "app_rc_end", C.GET_ROOM_MAPPING])
 
     async def test_stall_resolves_during_gap(self):

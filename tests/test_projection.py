@@ -250,6 +250,44 @@ class ProjectionMathTests(unittest.TestCase):
         with self.assertRaises(projection.CalibrationError):
             projection.load_camera_model()
 
+    def test_default_profile_matches_qrevo_edge_3_pro_floor_geometry(self):
+        self.assertEqual(projection.DEFAULT_EXTRINSICS["height_mm"], 65.0)
+        self.assertEqual(projection.DEFAULT_EXTRINSICS["pitch_deg"], -6.0)
+        model = projection.load_camera_model()  # no calibration.json -> default profile
+        self.assertFalse(model.calibrated)
+        native = (960, 540)
+        # Observed flat-floor horizon ~58% down the native frame (was ~248 px with the old profile).
+        self.assertAlmostEqual(model.horizon_y(image_size=native), 314.1, delta=1.0)
+        self.assertAlmostEqual(model.horizon_y(), 418.9, delta=1.0)
+        # Baseboard 1.61 m ahead was observed at v = 334 px; the old profile projected that row to 553 mm.
+        _, v_board = model.floor_to_pixel(1610.0, 0.0, image_size=native)
+        self.assertAlmostEqual(v_board, 333.0, delta=2.0)
+        forward, _ = model.pixel_to_floor(480.0, 334.0, image_size=native)
+        self.assertAlmostEqual(forward, 1610.0, delta=100.0)
+        # Boxes at or above the floor horizon still fail closed.
+        hy = model.horizon_y(image_size=native)
+        for box in ([400, hy - 40, 560, hy - 5], [400, hy - 10, 560, hy + 10]):
+            with self.assertRaises(projection.ProjectionError):
+                projection.project_box(model, box, 0.0, 0.0, 0.0, native)
+
+    def test_calibration_file_overrides_default_profile_and_corrupt_file_fails_closed(self):
+        self.cal_path.write_text(json.dumps({
+            "version": 1,
+            "image_size": [1280, 720],
+            "intrinsics": {"fx": 600.0, "fy": 600.0, "cx": 640.0, "cy": 360.0},
+            "extrinsics": {"height_mm": 85.0, "pitch_deg": 5.0, "forward_offset_mm": 170.0, "left_offset_mm": 0.0},
+        }), encoding="utf-8")
+        calibrated = projection.load_camera_model()
+        self.assertTrue(calibrated.calibrated)
+        # The file's own geometry wins completely: horizon at cy - fy * tan(pitch).
+        expected_hy = 360.0 - 600.0 * math.tan(math.radians(5.0))
+        self.assertAlmostEqual(calibrated.horizon_y(), expected_hy, delta=0.5)
+        self.assertGreater(abs(calibrated.horizon_y() - projection.default_camera_model().horizon_y()), 50.0)
+
+        self.cal_path.write_text("{corrupt", encoding="utf-8")
+        with self.assertRaises(projection.CalibrationError):
+            projection.load_camera_model()
+
     def test_intrinsics_extrinsics_calibration_json_loads_cleanly(self):
         self.cal_path.write_text(json.dumps({
             "version": 1,
@@ -354,9 +392,30 @@ class SpotRobotTests(unittest.IsolatedAsyncioTestCase):
             self.advance(delay)
         return delay
 
+    async def asyncSetUp(self):
+        # A live camera keeps delivering frames of the current view between renders.
+        self.ticker = asyncio.create_task(self._stream_frames())
+        self.addAsyncCleanup(self._stop_ticker)
+
+    async def _stream_frames(self):
+        while True:
+            await asyncio.sleep(0.002)
+            if self.cam._latest is not None:
+                self.cam.frame_no += 1
+                self.cam.last_frame_at = self.now
+
+    async def _stop_ticker(self):
+        self.ticker.cancel()
+        await asyncio.gather(self.ticker, return_exceptions=True)
+
     async def _write(self, route: str, op: str, params=None):
         self.trace.append((route, op))
         self.params.append(params)
+        # Like the firmware, report manual mode once driving starts and idle once it ends.
+        if op == "app_rc_start":
+            self.status.state_name = "manual_mode"
+        elif op == "app_rc_end" and self.status.state_name == "manual_mode":
+            self.status.state_name = "idle"
         if self.on_write:
             self.on_write(op, params)
         return ["ok"]
@@ -498,10 +557,11 @@ class SpotRobotTests(unittest.IsolatedAsyncioTestCase):
             await self.r.project_box(good_box, from_inspection=insp_id)
         config.CALIBRATION_FILE.unlink()
 
-        # 3. Stale snapshot (age > 15s) -> map_fresh False -> refuses
+        # 3. Stale snapshot (age > 15s) without an inspection ID -> map_fresh False -> refuses.
+        # (With --from, a stationary robot is re-checked instead: see the re-validation tests.)
         self.now += 16.0
         with self.assertRaisesRegex(RuntimeError, "map_fresh=false|stale"):
-            await self.r.project_box(good_box, from_inspection=insp_id)
+            await self.r.project_box(good_box)
         self.now -= 16.0
 
         # 4. Snapshot marked non-stationary -> refuses
@@ -556,8 +616,8 @@ class SpotRobotTests(unittest.IsolatedAsyncioTestCase):
         ref_bytes = _make_reference_photo(mess_rgb)
 
         task = asyncio.create_task(self.r.spot_scan(headings=4, photo_bytes=ref_bytes))
-        # Step 1: app_rc_start wait (1.0s), app_rc_move wait (2.2s), settle wait (0.4s)
-        await self.pop_timer(1.0, advance=True)
+        # Step 1: cold app_rc_start warm-up (RC_WARMUP_S), app_rc_move wait (2.2s), settle wait (0.4s)
+        await self.pop_timer(robot.RC_WARMUP_S, advance=True)
         await self.pop_timer(2.2, advance=True)
         await self.pop_timer(robot.SPOT_SCAN_SETTLE_S, advance=True)
         # Step 2: app_rc_move wait (2.2s), settle wait (0.4s)
@@ -594,7 +654,9 @@ class SpotRobotTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(dhit["reapproach_only"])
         self.assertIsNone(dhit["suggested_zone_mm"])
         self.assertIsNotNone(dhit["reapproach_mm"])
-        self.assertAlmostEqual(dhit["reapproach_mm"]["x"], 800, delta=60)
+        # At 2.2 m one pixel row spans ~100 mm of floor, so a far sighting is only a coarse
+        # re-approach hint (the close-range lock-on below is held to < 50 mm).
+        self.assertAlmostEqual(dhit["reapproach_mm"]["x"], 800, delta=200)
         self.assertAlmostEqual(dhit["reapproach_mm"]["y"], 1500, delta=60)
 
         # project-box --from SCAN_ID --heading 1 maps to true world (2000, 2450) within < 50 mm without rotating back
@@ -651,7 +713,7 @@ class SpotRobotTests(unittest.IsolatedAsyncioTestCase):
 
         scan_task = asyncio.create_task(self.r.spot_scan(headings=4))
         # Let step 1 start manual mode and begin first rotation burst
-        await self.pop_timer(1.0, advance=True)
+        await self.pop_timer(robot.RC_WARMUP_S, advance=True)
         await self.pop_timer(2.2, advance=False)
         # Interrupt mid-rotation with stop!
         stop_res = await asyncio.wait_for(self.r.stop(), 1.0)
@@ -663,6 +725,247 @@ class SpotRobotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ops.count("app_rc_move"), 1)
         self.assertEqual(ops.count("app_rc_end"), 1)
         self.assertGreater(ops.index("app_rc_end"), ops.index("app_rc_move"))
+
+    # ---- live-hardware findings: RC warm-up, fresh frames, stationary exit, re-validation ----
+    async def _drive(self, task: asyncio.Task, delays: list[float] | None = None, on_timer=None):
+        """Advance every robot timer as soon as it is armed until the task finishes."""
+        while not task.done():
+            getter = asyncio.ensure_future(self.timers.get())
+            done, _ = await asyncio.wait({task, getter}, timeout=5.0, return_when=asyncio.FIRST_COMPLETED)
+            if getter not in done:
+                getter.cancel()
+                await asyncio.gather(getter, return_exceptions=True)
+                if not done:
+                    self.fail("robot task neither finished nor armed a timer")
+                continue
+            delay = getter.result()
+            if delays is not None:
+                delays.append(delay)
+            self.advance(delay)
+            if on_timer:
+                on_timer(delay)
+        return await task
+
+    def _scan_world(self, *, lag_frames: bool = False, ignore_first_pivot: bool = False,
+                    exit_lag_polls: int = 0):
+        """Robot at (2000, 1500) facing 0 deg; a mess sits 950 mm away at heading 90 deg.
+
+        lag_frames: the rotated view reaches the stream only after the pivot settles.
+        ignore_first_pivot: firmware accepts the first app_rc_move but does not turn (cold start).
+        exit_lag_polls: status keeps reading manual_mode for this many reads after app_rc_end.
+        """
+        model = projection.default_camera_model()
+        pose_x, pose_y = 2000.0, 1500.0
+        world = NS(heading=0.0, moves=0, exit_reads=0, mess=(2000.0, 2450.0), pending_render=False)
+        self.md.vacuum_position = NS(x=pose_x, y=pose_y, a=0.0)
+        mess_rgb = (175, 45, 30)
+
+        def render():
+            self.set_camera_image(_render_floor_scene(
+                model, pose_x, pose_y, world.heading, patches=[(*world.mess, 45.0, mess_rgb)]))
+
+        def on_write(op, params):
+            if op == "app_rc_move":
+                world.moves += 1
+                if not (ignore_first_pivot and world.moves == 1):
+                    p = params[0]
+                    world.heading = projection._wrap_deg(
+                        world.heading + math.degrees(p["omega"]) * (p["duration"] / 1000.0))
+                self.md.vacuum_position = NS(x=pose_x, y=pose_y, a=round(world.heading, 2))
+                if lag_frames:
+                    world.pending_render = True
+                else:
+                    render()
+            elif op == "app_rc_end" and exit_lag_polls:
+                self.status.state_name = "manual_mode"
+            elif (op == C.GET_STATUS and exit_lag_polls and self.status.state_name == "manual_mode"
+                  and not self.r._rc_active):
+                world.exit_reads += 1
+                if world.exit_reads > exit_lag_polls:
+                    self.status.state_name = "idle"
+
+        def on_timer(delay):
+            # The settled view arrives on the stream shortly after the settle wait ends.
+            if world.pending_render and delay == robot.SPOT_SCAN_SETTLE_S:
+                world.pending_render = False
+                asyncio.get_running_loop().call_later(0.01, render)
+
+        render()
+        self.on_write = on_write
+        return world, _make_reference_photo(mess_rgb), on_timer
+
+    async def test_spot_scan_uses_post_pivot_frames_and_confirms_stationary_exit(self):
+        await self._stop_ticker()  # frames arrive only when the stream delivers a new view
+        world, ref, on_timer = self._scan_world(lag_frames=True, exit_lag_polls=2)
+        delays: list[float] = []
+        task = asyncio.create_task(self.r.spot_scan(headings=4, photo_bytes=ref))
+        scan = await self._drive(task, delays, on_timer)
+
+        # Cold manual start pays the warm-up once; later pivots reuse manual mode.
+        self.assertEqual(delays.count(robot.RC_WARMUP_S), 1)
+        self.assertEqual(delays[0], robot.RC_WARMUP_S)
+        # Two status reads still said manual_mode after app_rc_end before the robot read idle.
+        self.assertEqual(delays.count(robot.RC_EXIT_POLL_S), 2)
+        ops = [op for _, op in self.trace]
+        end = ops.index("app_rc_end")
+        self.assertEqual(ops[end + 1:].count(C.GET_STATUS), 3)
+        self.assertTrue(scan["map_fresh"])
+        self.assertTrue(scan["heading_reconciled"])
+        self.assertNotIn("warning", scan)
+        # Each heading used the settled view: the mess is found at heading 1, not one heading late.
+        self.assertTrue(scan["crops"])
+        self.assertEqual(scan["crops"][0]["heading_index"], 1)
+
+    async def test_spot_scan_warns_when_no_new_frame_arrives_after_a_pivot(self):
+        await self._stop_ticker()
+        self.enterContext(patch.object(robot, "SPOT_SCAN_FRAME_TIMEOUT_S", 0.05))
+        world, ref, _ = self._scan_world()
+        self.on_write = None  # the robot turns but the stream freezes on the first view
+        task = asyncio.create_task(self.r.spot_scan(headings=3, photo_bytes=ref))
+        scan = await self._drive(task)
+        self.assertIn("warning", scan)
+        self.assertIn("heading(s) 1, 2", scan["warning"])
+
+    async def test_spot_scan_heading_drift_warns_and_blocks_later_projection(self):
+        world, ref, on_timer = self._scan_world(ignore_first_pivot=True)
+        task = asyncio.create_task(self.r.spot_scan(headings=4, photo_bytes=ref))
+        scan = await self._drive(task, None, on_timer)
+        self.assertAlmostEqual(world.heading, 180.0, delta=1.0)  # 3 x 90 commanded, first pivot ignored
+        self.assertFalse(scan["heading_reconciled"])
+        self.assertIn("warning", scan)
+        self.assertIn("deviated by 90 deg", scan["warning"])
+        # The unverified final heading never passes a stationary re-validation.
+        u, v = projection.default_camera_model().floor_to_pixel(900.0, 0.0)
+        self.now += 20.0
+        with self.assertRaisesRegex(RuntimeError, "Robot moved"):
+            await self.r.project_box([u - 20, v - 12, u + 20, v + 12], from_inspection=scan["scan_id"],
+                                     heading_index=3)
+
+    async def test_spot_scan_map_not_fresh_when_robot_never_settles_after_manual_exit(self):
+        world, ref, on_timer = self._scan_world(exit_lag_polls=10_000)
+        delays: list[float] = []
+        task = asyncio.create_task(self.r.spot_scan(headings=2, photo_bytes=ref))
+        scan = await self._drive(task, delays, on_timer)
+        polls = 1 + math.ceil(robot.RC_EXIT_TIMEOUT_S / robot.RC_EXIT_POLL_S)
+        self.assertEqual(delays.count(robot.RC_EXIT_POLL_S), polls - 1)
+        self.assertFalse(scan["map_fresh"])
+
+    async def test_project_box_from_scan_revalidates_against_final_heading_after_15s(self):
+        world, ref, on_timer = self._scan_world()
+        task = asyncio.create_task(self.r.spot_scan(headings=4, photo_bytes=ref))
+        scan = await self._drive(task, None, on_timer)
+        self.assertTrue(scan["map_fresh"])
+        top = scan["crops"][0]
+        self.assertEqual(top["heading_index"], 1)
+
+        # The robot rests at heading 270, not the scan's base heading 0.
+        self.now += 25.0
+        self.trace.clear()
+        proj = await self.r.project_box(top["box_px"], from_inspection=scan["scan_id"], heading_index=1)
+        self.assertIn(C.GET_STATUS, [op for _, op in self.trace])
+        self.assertTrue(proj["map_fresh"])
+        err = math.hypot(proj["target_mm"]["x"] - world.mess[0], proj["target_mm"]["y"] - world.mess[1])
+        self.assertLess(err, 50.0)
+
+        # A scan whose resting heading drifted more than 5 deg is refused.
+        await asyncio.sleep(0.01)  # let the live stream deliver a frame at the new clock time
+        scan2 = await self._drive(asyncio.create_task(self.r.spot_scan(headings=4, photo_bytes=ref)), None, on_timer)
+        self.md.vacuum_position = NS(x=2000, y=1500, a=projection._wrap_deg(world.heading + 6.0))
+        self.now += 25.0
+        with self.assertRaisesRegex(RuntimeError, "Robot moved"):
+            await self.r.project_box(top["box_px"], from_inspection=scan2["scan_id"], heading_index=1)
+
+    async def _inspect_at_origin(self) -> tuple[str, list[float]]:
+        model = projection.default_camera_model()
+        self.md.vacuum_position = NS(x=2000.0, y=1500.0, a=0.0)
+        self.set_camera_image(_render_floor_scene(model, 2000.0, 1500.0, 0.0,
+                                                  patches=[(2900.0, 1500.0, 42.0, (68, 34, 18))]))
+        insp = await self.r.spot_inspect()
+        u, v = model.floor_to_pixel(900.0, 0.0)
+        return insp["inspection_id"], [u - 20, v - 12, u + 20, v + 12]
+
+    async def test_project_box_from_inspect_revalidates_stationary_pose_after_15s(self):
+        insp_id, box = await self._inspect_at_origin()
+        refreshes = self.r.v1.map_content.refresh.await_count
+
+        # 30 s spent reading crops while the robot stayed idle: re-checked, then allowed.
+        self.now += 30.0
+        self.trace.clear()
+        res = await self.r.project_box(box, from_inspection=insp_id)
+        self.assertTrue(res["map_fresh"])
+        self.assertAlmostEqual(res["target_mm"]["x"], 2900, delta=10)
+        self.assertEqual([op for _, op in self.trace], [C.GET_STATUS])
+        self.assertEqual(self.r.v1.map_content.refresh.await_count, refreshes + 1)
+
+        # The re-checked inspection stays usable without another refresh while the map is fresh.
+        self.trace.clear()
+        await self.r.project_box(box, from_inspection=insp_id)
+        self.assertEqual(self.trace, [])
+
+        # Small LiDAR jitter (36 mm, 3 deg) is tolerated; the frame's own pose is still used.
+        self.now += 30.0
+        self.md.vacuum_position = NS(x=2030.0, y=1520.0, a=3.0)
+        res = await self.r.project_box(box, from_inspection=insp_id)
+        self.assertAlmostEqual(res["target_mm"]["x"], 2900, delta=10)
+        self.assertEqual(res["pose"], {"x": 2000, "y": 1500, "heading": 0.0})
+
+    async def test_project_box_from_inspect_fails_closed_on_drift_motion_and_ttl(self):
+        # 1. Carried 60 mm while idle -> refused.
+        insp_id, box = await self._inspect_at_origin()
+        self.now += 20.0
+        self.md.vacuum_position = NS(x=2060.0, y=1500.0, a=0.0)
+        with self.assertRaisesRegex(RuntimeError, "Robot moved"):
+            await self.r.project_box(box, from_inspection=insp_id)
+        # ... and the inspection stays unusable afterwards.
+        with self.assertRaisesRegex(RuntimeError, "Robot moved"):
+            await self.r.project_box(box, from_inspection=insp_id)
+
+        # 2. Bumped 6 deg -> refused.
+        insp_id, box = await self._inspect_at_origin()
+        self.now += 20.0
+        self.md.vacuum_position = NS(x=2000.0, y=1500.0, a=6.0)
+        with self.assertRaisesRegex(RuntimeError, "Robot moved"):
+            await self.r.project_box(box, from_inspection=insp_id)
+
+        # 3. Older than the 120 s TTL -> refused without any refresh.
+        insp_id, box = await self._inspect_at_origin()
+        self.now += robot.INSPECTION_TTL_S + 1.0
+        self.trace.clear()
+        with self.assertRaisesRegex(RuntimeError, "Inspection expired"):
+            await self.r.project_box(box, from_inspection=insp_id)
+        self.assertEqual(self.trace, [])
+
+        # 4. The fresh status read shows a job started -> refused.
+        insp_id, box = await self._inspect_at_origin()
+        self.now += 20.0
+
+        def job_started(op, params):
+            if op == C.GET_STATUS:
+                self.status.state_name = "going_to_target"
+
+        self.on_write = job_started
+        with self.assertRaisesRegex(RuntimeError, "Robot moved|stationary"):
+            await self.r.project_box(box, from_inspection=insp_id)
+        self.on_write = None
+        self.status.state_name = "idle"
+
+        # 5. Snapshot already marked non-stationary -> refused immediately, no refresh.
+        insp_id, box = await self._inspect_at_origin()
+        self.now += 20.0
+        self.r.snapshot.stationary = False
+        self.trace.clear()
+        with self.assertRaisesRegex(RuntimeError, "map_fresh=false"):
+            await self.r.project_box(box, from_inspection=insp_id)
+        self.assertEqual(self.trace, [])
+
+        # 6. A command since the inspection (new generation) -> refused before anything else.
+        insp_id, box = await self._inspect_at_origin()
+        self.now += 20.0
+        self.r._generation += 1
+        self.trace.clear()
+        with self.assertRaisesRegex(RuntimeError, "Robot moved"):
+            await self.r.project_box(box, from_inspection=insp_id)
+        self.assertEqual(self.trace, [])
 
     async def test_camera_off_preserved_mid_job_and_bounded_staged_retention(self):
         # Camera suppressed + active job -> refused without lifting camera_suppressed

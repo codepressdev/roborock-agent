@@ -16,6 +16,7 @@ import math
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -180,14 +181,15 @@ def _make_zone_coverage_path(zone: list[int]) -> NS:
     """Generate a dense boustrophedon cleaning path covering every 100 mm cell in `zone`."""
     x0, y0, x1, y1 = zone
     pts: list[Point] = []
-    y = y0 + 50
-    row = 0
-    while y <= y1 - 20:
-        xs = range(x0 + 50, x1 - 10, 100) if row % 2 == 0 else range(x1 - 50, x0 + 10, -100)
-        for x in xs:
+    rows = list(range(y0 + 50, y1 - 49, 100))
+    if not rows or rows[-1] < y1 - 50:
+        rows.append(y1 - 50)  # always sweep the far edge, whatever the zone size
+    cols = list(range(x0 + 50, x1 - 49, 100))
+    if not cols or cols[-1] < x1 - 50:
+        cols.append(x1 - 50)
+    for row, y in enumerate(rows):
+        for x in (cols if row % 2 == 0 else reversed(cols)):
             pts.append(Point(x, y))
-        y += 120
-        row += 1
     if not pts:
         pts = [Point((x0 + x1) / 2, (y0 + y1) / 2)]
     return NS(path=[pts])
@@ -353,7 +355,9 @@ class SpotJourneyTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(config, "HOME", self.home))
         self.enterContext(patch.object(config, "OUT_DIR", self.home / "out"))
         self.enterContext(patch.object(config, "RUN_DIR", self.home / "run"))
-        self.enterContext(patch.object(config, "SOCKET", self.home / "run" / "agent.sock"))
+        # The CLI child resolves its home, so serve on the socket path it will compute.
+        self.enterContext(patch.object(config, "SOCKET", config.socket_path(config.resolve_home(self.home))))
+        self.addCleanup(config.SOCKET.unlink, missing_ok=True)
         self.enterContext(patch.object(config, "CALIBRATION_FILE", self.home / "calibration.json"))
         self.enterContext(patch.object(robot, "RUN_DIR", self.home / "run"))
         self.enterContext(patch.object(robot, "NAMES_FILE", self.home / "names.json"))
@@ -384,6 +388,7 @@ class SpotJourneyTests(unittest.IsolatedAsyncioTestCase):
         self.server: asyncio.base_events.Server | None = None
         self.helper: helper.Helper | None = None
         self.world: SimulatedWorld | None = None
+        self.ticker: asyncio.Task | None = None
 
     async def _start_world(self, world: SimulatedWorld) -> None:
         if self.server is not None:
@@ -423,10 +428,24 @@ class SpotJourneyTests(unittest.IsolatedAsyncioTestCase):
         world.camera = cam
         world.sync_pose()
         world.push_camera_frame(asyncio.get_running_loop().time())
+        if self.ticker is not None:
+            self.ticker.cancel()
+        self.ticker = asyncio.create_task(self._stream_frames(cam))
 
         self.server = await asyncio.start_unix_server(self.helper.handle, path=str(config.SOCKET), limit=2**24)
 
+    @staticmethod
+    async def _stream_frames(cam: robot.Camera) -> None:
+        """A live stream keeps delivering frames of the current view (~30 fps) between motion renders."""
+        while True:
+            await asyncio.sleep(0.03)
+            cam.frame_no += 1
+            cam.last_frame_at = time.monotonic()
+
     async def asyncTearDown(self) -> None:
+        if self.ticker is not None:
+            self.ticker.cancel()
+            await asyncio.gather(self.ticker, return_exceptions=True)
         if self.server is not None:
             self.server.close()
             await self.server.wait_closed()
@@ -598,11 +617,17 @@ class SpotJourneyTests(unittest.IsolatedAsyncioTestCase):
 
         scan2 = await self.cli("spot-scan", "--headings", 4, "--photo", str(photo_path))
         self.assertTrue(scan2["crops"])
+        # Manual mode was exited and confirmed stationary before the post-scan map read.
+        self.assertTrue(scan2["map_fresh"])
+        self.assertTrue(scan2["heading_reconciled"])
+        self.assertNotIn("warning", scan2)
         close_hit = scan2["crops"][0]
         self.assertFalse(close_hit["reapproach_only"])
         self.assertEqual(classify_crop_pixels(close_hit["crop_image"]), "dry_debris")
 
-        # 5. Lock onto (3200, -800) within < 50 mm using --from SCAN_ID --heading K.
+        # 5. Lock onto (3200, -800) within < 50 mm using --from SCAN_ID --heading K, after the
+        # agent spent longer than the 15 s map freshness window reading the crops (robot idle).
+        self.helper.robot.snapshot.captured -= 20.0
         bx0, by0, bx1, by1 = close_hit["box_px"]
         proj = await self.cli(
             "project-box", bx0, by0, bx1, by1,
@@ -615,6 +640,7 @@ class SpotJourneyTests(unittest.IsolatedAsyncioTestCase):
             proj["target_mm"]["y"] - TRUE_SPOT_MM[1],
         )
         self.assertLess(err_mm, 50.0, f"Scan lock-on error {err_mm:.1f} mm >= 50 mm")
+        self.assertTrue(proj["map_fresh"])
 
         # 6. Clean-zone + wait + coverage + post-clean check + camera-off + dock.
         zx0, zy0, zx1, zy1 = proj["zone_mm"]

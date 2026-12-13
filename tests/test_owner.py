@@ -9,6 +9,8 @@ import time
 import unittest
 from pathlib import Path
 
+from roborock_agent import config
+
 # Only injected into the test children. No account, device or service is used.
 FAKE = """
 from roborock_agent import config, robot
@@ -51,7 +53,8 @@ class Ownership(unittest.TestCase):
             (home / "auth.json").write_text("{}")
             env = dict(os.environ, ROBOROCK_AGENT_HOME=tmp, ROBOROCK_AGENT_PORT="0",
                        PYTHONPATH=os.pathsep.join((tmp, str(Path("src").resolve()))))
-            socket = home / "run" / "agent.sock"
+            # The children resolve the home, so a long resolved temp path uses the short fallback socket.
+            socket = config.socket_path(config.resolve_home(tmp))
             owners = home / "owners"
 
             def launch(*args):

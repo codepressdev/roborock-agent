@@ -112,14 +112,21 @@ def read_image(path):
 class Journey(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="")))
-        for attr, value in (("OUT_DIR", self.home / "out"), ("SOCKET", self.home / "run/agent.sock")):
+        # The CLI child resolves its home, so serve on the socket path it will compute.
+        socket = config.socket_path(config.resolve_home(self.home))
+        for attr, value in (("OUT_DIR", self.home / "out"), ("SOCKET", socket)):
             self.enterContext(patch.object(config, attr, value))
-        self.enterContext(patch.object(robot, "RUN_DIR", config.SOCKET.parent))
+        self.enterContext(patch.object(robot, "RUN_DIR", self.home / "run"))
         self.enterContext(patch.object(robot, "NAMES_FILE", self.home / "names"))
         self.enterContext(patch.object(cloud, "settings", return_value=None))
         # Compress only the job grace for the journey. Full grace is tested separately.
         self.enterContext(patch.object(robot, "JOB_GRACE_S", 1))
-        config.SOCKET.parent.mkdir()
+        # Likewise the cold manual-mode warm-up (the full 5 s is tested in test_motion).
+        self.enterContext(patch.object(robot, "RC_WARMUP_S", 1.0))
+        (self.home / "run").mkdir()
+        config.ensure_socket_dir(config.SOCKET.parent)
+        config.SOCKET.unlink(missing_ok=True)
+        self.addCleanup(config.SOCKET.unlink, missing_ok=True)
         config.OUT_DIR.mkdir()
         (self.home / "auth.json").write_text("{}")
         self.helper = helper.Helper()
@@ -177,7 +184,9 @@ class Journey(unittest.IsolatedAsyncioTestCase):
         self.assertLess(offsets[0], 0)
         self.assertTrue(any(0 < t < ms / 1000 for t in offsets))
         self.assertGreaterEqual(round(data["settled_s"] * 1000), ms + 200)
-        self.assertGreater(offsets[-1], data["settled_s"])
+        # The helper waits for a frame strictly after settling; both values are rounded to
+        # whole milliseconds, so a frame within 0.5 ms of settling can round to equal.
+        self.assertGreaterEqual(offsets[-1], data["settled_s"])
         return data
 
     async def test_landmark(self):
