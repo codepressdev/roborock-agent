@@ -24,6 +24,8 @@ class YOLOXHead(nn.Module):
         in_channels=[256, 512, 1024],
         act="silu",
         depthwise=False,
+        neg_cls_weight=0.0,
+        neg_cls_topk=32,
     ):
         """
         Args:
@@ -123,6 +125,8 @@ class YOLOXHead(nn.Module):
             )
 
         self.use_l1 = False
+        self.neg_cls_weight = float(neg_cls_weight)
+        self.neg_cls_topk = int(neg_cls_topk)
         self.l1_loss = nn.L1Loss(reduction="none")
         self.bcewithlog_loss = nn.BCEWithLogitsLoss(reduction="none")
         self.iou_loss = IOUloss(reduction="none")
@@ -370,6 +374,8 @@ class YOLOXHead(nn.Module):
             if self.use_l1:
                 l1_targets.append(l1_target)
 
+        fg_masks_per_img = fg_masks
+        obj_weights_per_img = obj_weights
         cls_targets = torch.cat(cls_targets, 0)
         reg_targets = torch.cat(reg_targets, 0)
         obj_targets = torch.cat(obj_targets, 0)
@@ -391,6 +397,36 @@ class YOLOXHead(nn.Module):
         if known is not None:
             loss_cls = loss_cls * torch.cat(cls_weights, 0)
         loss_cls = loss_cls.sum() / num_fg
+        if self.neg_cls_weight > 0:
+            neg_losses = []
+            neg_terms = 0.0
+            for batch_idx in range(outputs.shape[0]):
+                bg_valid = (~fg_masks_per_img[batch_idx]) & (
+                    obj_weights_per_img[batch_idx][:, 0] > 0
+                )
+                if not bg_valid.any():
+                    continue
+                bg_cls = cls_preds[batch_idx][bg_valid]
+                k = min(self.neg_cls_topk, bg_cls.shape[0])
+                if k <= 0:
+                    continue
+                topk_logits, _ = torch.topk(bg_cls, k=k, dim=0)
+                neg_bce = self.bcewithlog_loss(
+                    topk_logits, torch.zeros_like(topk_logits)
+                )
+                if known is not None:
+                    kw = known[batch_idx].to(dtype).unsqueeze(0)
+                    neg_bce = neg_bce * kw
+                    active = float(kw.sum().item())
+                else:
+                    active = float(self.num_classes)
+                if active > 0:
+                    neg_losses.append(neg_bce.sum() / k)
+                    neg_terms += active
+            if neg_losses and neg_terms > 0:
+                loss_cls = loss_cls + self.neg_cls_weight * (
+                    torch.stack(neg_losses).sum() / neg_terms
+                )
         if self.use_l1:
             loss_l1 = (
                 self.l1_loss(origin_preds.view(-1, 4)[fg_masks], l1_targets)

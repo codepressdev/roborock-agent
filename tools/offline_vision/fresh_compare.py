@@ -63,6 +63,15 @@ def inputs(args):
     )
     require(audit.digest(args.detector, 40 * MB) == hazards.SHA)
     lock.update(detector=hazards.SHA, fit=args.fit_pin, model=args.pin)
+    fast = getattr(args, "fast_hazard", None)
+    if fast is not None:
+        h_model, h_path, h_pin = fast
+        require(audit.digest(h_path, 40 * MB) == h_pin)
+        lock["fast_hazard"] = {"model": h_model, "sha256": h_pin}
+    if getattr(args, "lazy_hazard", False):
+        lock["lazy_hazard"] = True
+    if getattr(args, "floor_v2", False):
+        lock["floor_v2"] = True
     family_pack.directory(args.model, True)
     old = target_compare.checkpoint(args.model, args.pin)
     require(old and old.thresholds == floor_policy.THRESHOLDS)
@@ -171,6 +180,25 @@ def main():
                 action="append",
                 metavar="NAME=PATH:PIN",
                 help="real-1 arm: " + ", ".join(fresh_real.NAMES),
+            )
+            sub.add_argument(
+                "--lazy-hazard",
+                action="store_true",
+                help="v2: run candidate detector first and skip hazard/floor checks on empty ticks",
+            )
+            sub.add_argument(
+                "--floor-v2",
+                action="store_true",
+                help="v2: use target-masked, plane-normalized floor geometry_v2",
+            )
+            sub.add_argument(
+                "--fast-hazard",
+                type=fresh_real.fast_hazard_spec,
+                default=None,
+                metavar="MODEL=PATH:PIN",
+                help="v2: optional pinned 416px hazard detector ("
+                + ", ".join(fresh_real.HAZARD_MODELS)
+                + ")",
             )
     return run(parser.parse_args())
 

@@ -1,7 +1,10 @@
 """Optional stricter veto and a separate generated-only support experiment."""
 
-from floor_evidence import SUPPORT
+from floor_evidence import CONFLICT, MODEL_ERRORS, SUPPORT
+from hazards import geometry_v2, overlaps, regions as hazard_regions
 from localio import cv, np
+from review_labels import box as check_box
+from review_packet import require
 
 
 def specks(gray, target):
@@ -129,3 +132,60 @@ def experimental(img, baseline):
             )
         )
     return summarize(baseline, rows)
+
+
+def assess_v2(sample, img, target, detections, problem):
+    """Drop-in v2 floor assessment using target-masked, plane-normalized geometry_v2."""
+    require(img.shape == (sample["height"], sample["width"], 3))
+    require(problem is None or problem in MODEL_ERRORS)
+    if target is not None:
+        check_box(target, sample)
+    for obj in detections:
+        check_box(obj["box"], sample)
+    areas = hazard_regions(img.shape, target)
+    names = ("area", "corridor") if target else ("fallback",)
+    v2 = geometry_v2(img, target, areas, detections=detections, problem=problem)
+    v2_conflict = CONFLICT | {"small"}
+    rows = []
+    for name, part in zip(names, v2["regions"], strict=True):
+        bounds = part["bounds"]
+        reasons = set(part["reasons"])
+        objects = [d for d in detections if overlaps(d["box"], bounds)]
+        if objects:
+            reasons.add("object")
+        if problem:
+            reasons.add(problem)
+        ordered = sorted(reasons)
+        rows.append(
+            {
+                "name": name,
+                "bounds": bounds,
+                "plane": v2["plane"],
+                "agreement": part["agreement"],
+                "tolerance": part["tolerance"],
+                "texture": part["texture"],
+                "highlights": part["highlights"],
+                "outlier_fraction": part["outlier_fraction"],
+                "edge_pixels": part["edge_pixels"],
+                "shapes": part["shapes"],
+                "detections": objects,
+                "model_problem": problem,
+                "supported": not bool(reasons & SUPPORT),
+                "conflict": bool(reasons & v2_conflict),
+                "reasons": ordered,
+                "eligible": not reasons,
+            }
+        )
+    all_reasons = set().union(*(row["reasons"] for row in rows))
+    if target is None:
+        all_reasons.add("no_match")
+    return {
+        "sample": sample,
+        "target": target,
+        "regions": rows,
+        "model_problem": problem,
+        "supported": all(row["supported"] for row in rows),
+        "conflict": any(row["conflict"] for row in rows),
+        "reasons": sorted(all_reasons),
+        "eligible": not all_reasons,
+    }

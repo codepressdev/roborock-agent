@@ -678,3 +678,171 @@ def slow_third(self, bgr):
     self.calls += 1
     self.clock.advance(self.delay if self.calls != 3 else 10**9)
     return [(c, s, list(b)) for c, s, b in self.rows]
+
+
+class CountingHazard:
+    """Simulated 640px YOLOX-S hazard detector recording invocations and CPU cost."""
+
+    def __init__(self, clock, delay_ns=224_000_000, objects=(), problem=None):
+        self.clock = clock
+        self.delay_ns = delay_ns
+        self.objects = list(objects)
+        self.problem = problem
+        self.calls = 0
+
+    def infer(self, image):
+        self.calls += 1
+        self.clock.advance(self.delay_ns)
+        if self.problem:
+            return [], self.problem
+        return [dict(o) for o in self.objects], None
+
+
+class SequenceStub:
+    """Stub predictor whose per-tick detections follow a scripted schedule."""
+
+    def __init__(self, clock, classes, schedule, delay_ns=35_000_000):
+        self.clock = clock
+        self.classes = classes
+        self.schedule = list(schedule)
+        self.delay_ns = delay_ns
+        self.calls = 0
+
+    def predict(self, bgr):
+        idx = self.calls
+        self.calls += 1
+        self.clock.advance(self.delay_ns)
+        return [(c, s, list(b)) for c, s, b in self.schedule[idx]]
+
+
+def textured_long(n):
+    """Distinct textured frames for arbitrary sequence lengths (no uint8 overflow)."""
+    base = test_target_compare.moving(1.0, 0, 0)
+    for i in range(n):
+        image = base.copy()
+        image[:10, :10] = ((i * 7) % 256, (i * 13) % 256, (i * 29) % 256)
+        data = jpeg(image)
+        key = {
+            "frame": i + 1,
+            "latest": i + 1,
+            "tick_ns": i * STEP,
+            "receipt_ns": i * STEP,
+        }
+        yield key, Frame(i + 1, i * STEP, 0, len(data)), False, io.BytesIO(data)
+
+
+class LazyHazardGating(unittest.TestCase):
+    """Two-stage candidate-first lazy hazard gating vs unconditional 640px hazard."""
+
+    def _run(self, schedule, *, lazy_hazard, floor_v2=False, hazard_objects=(), hazard_problem=None):
+        clock = Clock(1000)
+        stub = SequenceStub(clock, ("litter", "liquid_stain"), schedule, delay_ns=35_000_000)
+        arm = fresh_real.real_eval.PredictorArm("yolo_real", stub, "finetuned")
+        ref = target_tracking.Reference.build(scene(), None)
+        matcher = fresh_real.DetectorMatcher(arm, ref)
+        hazard = CountingHazard(
+            clock, delay_ns=224_000_000, objects=hazard_objects, problem=hazard_problem
+        )
+        n = len(schedule)
+        with (
+            patch.object(fresh_replay, "CLOCK", clock),
+            patch.object(fresh_real, "CLOCK", clock),
+        ):
+            events = list(
+                fresh_replay.sequence(
+                    textured_long(n),
+                    "prefix",
+                    {i * STEP: i + 1 for i in range(n)},
+                    "mock",
+                    matcher,
+                    hazard,
+                    skip=False,
+                    lazy_hazard=lazy_hazard,
+                    floor_v2=floor_v2,
+                )
+            )
+        return events, hazard, fresh_real.profile(events)
+
+    def test_lazy_hazard_skips_90_percent_empty_ticks_and_cuts_median_cpu_over_3x(self):
+        # 100 ticks: 90% empty, 10% candidate ticks (five 2-tick candidate streaks).
+        candidate_indices = {8, 9, 28, 29, 48, 49, 68, 69, 88, 89}
+        schedule = [
+            [("litter", 0.9, target_box())] if i in candidate_indices else []
+            for i in range(100)
+        ]
+
+        v1_events, v1_hazard, v1_prof = self._run(schedule, lazy_hazard=False)
+        v2_events, v2_hazard, v2_prof = self._run(schedule, lazy_hazard=True, floor_v2=True)
+
+        # Unconditional v1 calls hazard on every tick and never records hazard_skipped.
+        self.assertEqual(v1_hazard.calls, 100)
+        self.assertTrue(all("hazard_skipped" not in e for e in v1_events))
+        self.assertNotIn("hazard_skipped", v1_prof)
+
+        # Two-stage v2 calls hazard ONLY on the 10 candidate ticks.
+        self.assertEqual(v2_hazard.calls, 10)
+        self.assertEqual(v2_prof["hazard_skipped"], 90)
+        for i, ev in enumerate(v2_events):
+            if i in candidate_indices:
+                self.assertFalse(ev["hazard_skipped"])
+                self.assertGreaterEqual(ev["costs"]["hazard_model"], 224_000_000)
+            else:
+                self.assertTrue(ev["hazard_skipped"])
+                self.assertEqual(ev["costs"]["hazard_model"], 0)
+                self.assertEqual(ev["costs"]["floor"], 0)
+                self.assertIsNone(ev["candidate"])
+                self.assertFalse(ev["motion_authorized"])
+
+        # Median per-tick CPU time drops by >3x (~259 ms -> ~35 ms, >7x speedup).
+        v1_median_ms = v1_prof["stages"]["total"]["median_ms"]
+        v2_median_ms = v2_prof["stages"]["total"]["median_ms"]
+        self.assertGreater(v1_median_ms / v2_median_ms, 3.0)
+        self.assertEqual(v2_prof["stages"]["hazard_model"]["median_ms"], 0.0)
+        self.assertGreaterEqual(v1_prof["stages"]["hazard_model"]["median_ms"], 224.0)
+
+        # Candidate ticks with 2-hit streaks still detect cleanly with floor_v2.
+        detected_ticks = [
+            i for i, e in enumerate(v2_events) if fresh_real.outcome(e) == ("detected", None)
+        ]
+        self.assertEqual(detected_ticks, [9, 29, 49, 69, 89])
+
+    def test_lazy_hazard_runs_checks_on_candidates_liquid_holds_and_failures(self):
+        # Empty tick skips, liquid hold runs & vetoes, candidate tick with obstacle vetoes.
+        schedule = [
+            [],
+            [("liquid_stain", 0.8, LIQUID)],
+            [("litter", 0.9, target_box())],
+            [("litter", 0.9, target_box())],
+        ]
+        obstacle = [{"kind": "chair", "box": [280, 210, 340, 235]}]
+        events, hazard, _ = self._run(
+            schedule, lazy_hazard=True, floor_v2=True, hazard_objects=obstacle
+        )
+        self.assertEqual(hazard.calls, 3)
+        self.assertTrue(events[0]["hazard_skipped"])
+        self.assertFalse(events[1]["hazard_skipped"])
+        self.assertEqual(fresh_real.outcome(events[1]), ("vetoed", "liquid"))
+        self.assertEqual(fresh_real.outcome(events[3]), ("vetoed", "hazard_model"))
+
+        # Model failure fails closed on candidate ticks while empty ticks stay non-authorizing.
+        failed_events, failed_hazard, _ = self._run(
+            [[], [("litter", 0.9, target_box())]],
+            lazy_hazard=True,
+            hazard_problem="failed_model",
+        )
+        self.assertEqual(failed_hazard.calls, 1)
+        self.assertTrue(failed_events[0]["hazard_skipped"])
+        self.assertEqual(failed_events[1]["invalid"], "failure")
+
+    def test_fast_hazard_spec_parsing(self):
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--fast-hazard", type=fresh_real.fast_hazard_spec)
+        parsed = parser.parse_args(
+            ["--fast-hazard", "yolox_nano=/w/yolox_nano.onnx:" + "a" * 64]
+        )
+        self.assertEqual(
+            parsed.fast_hazard, ("yolox_nano", Path("/w/yolox_nano.onnx"), "a" * 64)
+        )
+        for bad in ("unknown=/x:1", "yolox_nano=/x", "yolox_nano=:1"):
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                parser.parse_args(["--fast-hazard", bad])

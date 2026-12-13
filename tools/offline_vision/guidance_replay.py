@@ -54,8 +54,49 @@ def candidate(result):
     return None
 
 
-def observe(image, sample, matcher, detector, prior, watch=None):
-    """`watch`, if given, has mark() and lap(stage) for an optional stage profile."""
+def _has_candidate(result):
+    if result["target"] is not None:
+        return True
+    raw = result.get("raw")
+    if not raw:
+        return False
+    if raw.get("hold"):
+        return True
+    peaks = raw.get("peaks") or {}
+    return any(p.get("positive") for p in peaks.values())
+
+
+def _skipped_floor(sample):
+    return {
+        "sample": sample,
+        "target": None,
+        "regions": [],
+        "model_problem": None,
+        "supported": True,
+        "conflict": False,
+        "reasons": ["no_match", "hazard_skipped"],
+        "eligible": False,
+        "hazard_skipped": True,
+    }
+
+
+def observe(
+    image,
+    sample,
+    matcher,
+    detector,
+    prior,
+    watch=None,
+    lazy_hazard=False,
+    floor_v2=False,
+):
+    """`watch`, if given, has mark() and lap(stage) for an optional stage profile.
+
+    When `lazy_hazard=True`, the candidate mess detector runs first; if no
+    candidate slot fires and no liquid hold triggers, the obstacle detector and
+    floor checks are skipped (`hazard_skipped=True`, `hazard_model` = 0 ms).
+    When `floor_v2=True`, floor checks use `floor_support.assess_v2`.
+    """
     result = matcher.match(image)
     box = result["target"]
     if box is not None and (not result["track"] or not bounded(box, sample)):
@@ -63,13 +104,27 @@ def observe(image, sample, matcher, detector, prior, watch=None):
         result.update(target=None, track=0, pause=False, reason="partial")
     if watch:
         watch.mark()
-    objects, problem = detector.infer(image)
-    if watch:
-        watch.lap("hazard_model")
-    initial = floor_evidence.assess(sample, image, result["target"], objects, problem)
-    floor = floor_support.with_small_objects(image, initial)
-    if watch:
-        watch.lap("floor")
+    skip_hazard = bool(lazy_hazard) and not _has_candidate(result)
+    if skip_hazard:
+        if watch:
+            watch.costs["hazard_model"] += 0
+            watch.costs["floor"] += 0
+        floor = _skipped_floor(sample)
+    else:
+        objects, problem = detector.infer(image)
+        if watch:
+            watch.lap("hazard_model")
+        if floor_v2:
+            floor = floor_support.assess_v2(
+                sample, image, result["target"], objects, problem
+            )
+        else:
+            initial = floor_evidence.assess(
+                sample, image, result["target"], objects, problem
+            )
+            floor = floor_support.with_small_objects(image, initial)
+        if watch:
+            watch.lap("floor")
     if result["raw"]:
         for row in result["raw"]["regions"]:
             prediction = policy.Prediction(row["loose"], row["mark"]).raw()
@@ -91,6 +146,8 @@ def observe(image, sample, matcher, detector, prior, watch=None):
         raw_mode=mode if pair else None,
         raw_box=result["target"] if pair else None,
     )
+    if lazy_hazard:
+        decision["hazard_skipped"] = skip_hazard
     if watch:
         watch.lap("decision")
     return decision

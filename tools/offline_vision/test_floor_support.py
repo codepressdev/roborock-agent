@@ -10,8 +10,8 @@ from fixtures import scene
 from floor_benchmark import benchmark, observation, sample
 from floor_evidence import assess
 from floor_policy import CLEAN, HOLD, MOP, VACUUM, Prediction, suggest
-from floor_support import experimental, tiles, with_small_objects
-from hazards import Detector
+from floor_support import assess_v2, experimental, geometry_v2, tiles, with_small_objects
+from hazards import Detector, geometry as geometry_v1, regions as hazard_regions
 from localio import STEP, cv, np
 from replay import MAX_AGE
 
@@ -216,3 +216,151 @@ class FloorPolicy(unittest.TestCase):
         ):
             held = replace(b, floor=dict(b.floor, **veto))
             self.assertEqual(suggest(a, held, stable=True)["suggestion"], HOLD)
+
+
+def wood_floor(
+    seed=0,
+    base_bgr=(96, 132, 174),
+    grad_y=36.0,
+    grad_x=14.0,
+    vertical_planks=False,
+    plank_span=12.0,
+    box=(270, 206, 356, 238),
+    add_crumbs=True,
+):
+    """Synthetic textured wood-grain floor with perspective lighting falloff."""
+    h, w = 360, 640
+    rng = np.random.default_rng(seed)
+    yy = np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None]
+    xx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
+    img = np.empty((h, w, 3), dtype=np.float32)
+    for c, val in enumerate(base_bgr):
+        img[..., c] = val + 0.5 * grad_y * yy + 0.5 * grad_x * xx
+    # Plank tone variation + subtle seams + directional wood grain.
+    if vertical_planks:
+        plank_w = 48
+        for x0 in range(0, w, plank_w):
+            shift = rng.uniform(-plank_span, plank_span)
+            img[:, x0 : x0 + plank_w] += shift
+            img[:, x0 : x0 + 1] -= 10.0
+        grain = np.sin(np.linspace(0, 38 * np.pi, w, dtype=np.float32))[None, :] * 3.5
+    else:
+        plank_h = 34
+        for y0 in range(0, h, plank_h):
+            shift = rng.uniform(-plank_span, plank_span)
+            img[y0 : y0 + plank_h, :] += shift
+            img[y0 : y0 + 1, :] -= 10.0
+        grain = np.sin(np.linspace(0, 34 * np.pi, h, dtype=np.float32))[:, None] * 3.5
+    img += grain[..., None]
+    img += rng.normal(0.0, 2.2, (h, w, 3)).astype(np.float32)
+    out = np.clip(img, 0, 255).astype(np.uint8)
+    if add_crumbs and box is not None:
+        l, t, r, b = box
+        for cy in range(t + 4, b - 3, 6):
+            for cx in range(l + 5, r - 4, 8):
+                cv.circle(out, (cx, cy), 2, (28, 34, 42), -1)
+    return out
+
+
+class GeometryV2(unittest.TestCase):
+    def test_passes_wood_grain_perspective_lit_floor_with_crumbs(self):
+        box = [270, 206, 356, 238]
+        configs = [
+            dict(seed=1, base_bgr=(96, 132, 174), grad_y=40.0, grad_x=16.0, vertical_planks=False),
+            dict(seed=2, base_bgr=(82, 112, 148), grad_y=34.0, grad_x=-18.0, vertical_planks=True),
+            dict(seed=3, base_bgr=(125, 145, 165), grad_y=48.0, grad_x=10.0, vertical_planks=False),
+            dict(seed=4, base_bgr=(105, 138, 178), grad_y=28.0, grad_x=22.0, vertical_planks=True),
+        ]
+        for cfg in configs:
+            with self.subTest(cfg=cfg):
+                img = wood_floor(**cfg, box=box, add_crumbs=True)
+                areas = hazard_regions(img.shape, box)
+                # v1 geometry vetoes every textured wood-grain perspective scene.
+                _, old_reasons = geometry_v1(img, areas)
+                self.assertTrue(old_reasons)
+                # v2 fits the 2D floor plane and masks the target crumb interior.
+                res = geometry_v2(img, box, areas)
+                self.assertTrue(res["eligible"], res["reasons"])
+                self.assertTrue(res["supported"])
+                self.assertFalse(res["conflict"])
+                self.assertEqual(res["reasons"], [])
+                # assess_v2 matches the floor_evidence schema and passes too.
+                full = assess_v2(sample(0), img, box, [], None)
+                self.assertTrue(full["eligible"], full["reasons"])
+                self.assertEqual([r["name"] for r in full["regions"]], ["area", "corridor"])
+
+    def test_vetoes_cables_margin_obstacles_glare_and_models_100_percent(self):
+        box = [270, 206, 356, 238]
+        areas = hazard_regions((360, 640, 3), box)
+
+        # 1. Cables / thin lines crossing corridor (horizontal, diagonal, vertical, 1px thin).
+        cable_specs = [
+            ((220, 290), (420, 285), 2),
+            ((240, 260), (390, 330), 3),
+            ((312, 245), (314, 345), 2),
+            ((260, 300), (370, 300), 1),
+        ]
+        for idx, (p1, p2, thick) in enumerate(cable_specs):
+            img = wood_floor(seed=10 + idx, box=box)
+            cv.line(img, p1, p2, (25, 25, 28), thick)
+            res = geometry_v2(img, box, areas)
+            self.assertFalse(res["eligible"], f"cable {idx} not vetoed")
+            self.assertTrue(res["conflict"])
+
+        # 2. Solid obstacles and small obstructions in target margin ring & corridor.
+        obstacle_rects = [
+            (242, 210, 266, 236),  # left margin ring outside box
+            (360, 208, 384, 236),  # right margin ring outside box
+            (295, 178, 330, 202),  # top margin ring outside box
+            (296, 276, 334, 316),  # solid bag/shoe in corridor
+            (305, 282, 312, 289),  # compact 7x7 small obstacle in corridor
+        ]
+        for idx, (l, t, r, b) in enumerate(obstacle_rects):
+            img = wood_floor(seed=20 + idx, box=box)
+            cv.rectangle(img, (l, t), (r, b), (30, 32, 36), -1)
+            res = geometry_v2(img, box, areas)
+            self.assertFalse(res["eligible"], f"obstacle {idx} not vetoed")
+            self.assertTrue(res["conflict"])
+
+        # 3. Specular liquid glare inside target box, in margin, and in corridor.
+        glare_spots = [
+            ((312, 222), (14, 6)),  # specular puddle inside target box!
+            ((254, 222), (8, 5)),   # glare in target margin
+            ((318, 290), (22, 9)),  # wet reflection in corridor
+        ]
+        for idx, (pt, axes) in enumerate(glare_spots):
+            img = wood_floor(seed=30 + idx, box=box)
+            cv.ellipse(img, pt, axes, 0, 0, 360, (252, 252, 252), -1)
+            res = geometry_v2(img, box, areas)
+            self.assertFalse(res["eligible"], f"glare {idx} not vetoed")
+            self.assertIn("suspect_surface", res["reasons"])
+            self.assertGreater(res["highlights"], 0)
+
+        # 4. Model detections & model failures always veto (even inside box).
+        clean_wood = wood_floor(seed=40, box=box)
+        res_obj = geometry_v2(
+            clean_wood, box, areas, detections=[{"kind": "chair", "box": [290, 212, 320, 230]}]
+        )
+        self.assertFalse(res_obj["eligible"])
+        self.assertIn("object", res_obj["reasons"])
+        for prob in ("missing_model", "invalid_model", "failed_model"):
+            res_prob = geometry_v2(clean_wood, box, areas, problem=prob)
+            self.assertFalse(res_prob["eligible"])
+            self.assertIn(prob, res_prob["reasons"])
+
+        # 5. Missing target box is never eligible.
+        res_none = geometry_v2(clean_wood, None)
+        self.assertFalse(res_none["eligible"])
+        self.assertIn("no_match", res_none["reasons"])
+
+    def test_vetoes_all_30_generated_blocked_benchmark_cases(self):
+        from floor_benchmark import cases, fixed_box
+
+        box = fixed_box(1, False)
+        blocked = [c for c in cases() if c.hazard is not None]
+        self.assertEqual(len(blocked), 30)
+        for case in blocked:
+            with self.subTest(case=case.name):
+                res = geometry_v2(case.image, box)
+                self.assertFalse(res["eligible"], f"{case.name} passed unexpectedly")
+                self.assertTrue(res["conflict"])

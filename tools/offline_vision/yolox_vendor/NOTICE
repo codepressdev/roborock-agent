@@ -31,6 +31,12 @@ Copied with changes (each file says "Modified" under the copyright line):
       Classes that are not annotated carry no classification loss on that
       image, and background anchors centred in an ignore region carry no
       objectness loss. With both left as None the loss is unchanged.
+    - YOLOXHead.__init__() takes optional `neg_cls_weight` (default 0.0) and
+      `neg_cls_topk` (default 32). When `neg_cls_weight > 0`, top-k hardest
+      non-ignored background anchors per image carry negative BCE class
+      supervision for classes marked known on that image so hold-class logits
+      cannot drift upward on clean/negative frames. Default 0.0 leaves v1 loss
+      unchanged.
   yolox/models/yolox.py -> yolox.py
     - forward() passes `known` and `ignore` to the head.
   yolox/utils/boxes.py (bboxes_iou only) and yolox/utils/compat.py

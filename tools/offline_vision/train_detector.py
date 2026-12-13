@@ -35,6 +35,8 @@ VERSION = onnx_detector.VERSION
 OPSET = 11
 SIZES = (416, 640)
 FLOOR = 0.01
+HOLD_CLASSES = frozenset({"liquid_stain"})
+DEFAULT_MAX_FALSE_HOLD_RATE = 0.05
 CLASS_ORDER = ("litter", "liquid_stain", "loose", "mark")
 SOURCE_CLASSES = {
     "hd10k": ("litter", "liquid_stain"),
@@ -218,36 +220,137 @@ def outcomes(dets, row, cls):
     return hits, alerts, len(gts)
 
 
-def thresholds(per_row, rows, classes):
+def _non_ignored_alerts(dets, row, cls):
+    ignores = [g["box"] for g in row.get("ignore", []) if g["class"] == cls]
+    alerts = []
+    for c, score, b in dets:
+        if c != cls:
+            continue
+        x, y = (b[0] + b[2]) / 2, (b[1] + b[3]) / 2
+        if not any(inside(g, x, y) for g in ignores):
+            alerts.append(float(score))
+    return alerts
+
+
+def thresholds(
+    per_row,
+    rows,
+    classes,
+    *,
+    max_false_hold_rate=None,
+    hold_classes=HOLD_CLASSES,
+    min_uncalibrated_hold_score=None,
+    details=None,
+):
     """Per-class F1-optimal score thresholds from tune rows only.
 
     A class with no tune positives, or with no threshold giving a hit, gets
-    None and is never emitted.
+    None and is never emitted. When `max_false_hold_rate` is given (opt-in v2
+    calibration), any class in `hold_classes` (default: `liquid_stain`) is
+    restricted to thresholds whose frame-level false-hold rate on negative tune
+    rows is at most `max_false_hold_rate`. If no negative tune rows exist for a
+    hold class, it is disabled (`None`, status `uncalibrated_hold_disabled`)
+    unless `min_uncalibrated_hold_score` supplies an explicit score floor (with
+    precision >= 0.5).
     """
     if any(r["split"] != "tune" for r in rows):
         raise ValueError("thresholds come from tune rows only")
+    if max_false_hold_rate is not None and not (0.0 <= max_false_hold_rate <= 1.0):
+        raise ValueError("max_false_hold_rate must be in [0, 1]")
+    if min_uncalibrated_hold_score is not None and not (
+        0.0 < min_uncalibrated_hold_score <= 1.0
+    ):
+        raise ValueError("min_uncalibrated_hold_score must be in (0, 1]")
     limits, f1s = {}, {}
     for c in classes:
+        is_hold = max_false_hold_rate is not None and c in hold_classes
         hits, alerts, positives = [], [], 0
+        neg_peaks = []
         for dets, r in zip(per_row, rows, strict=True):
             o = outcomes(dets, r, c)
             if o is not None:
                 hits += o[0]
                 alerts += o[1]
                 positives += o[2]
+                if is_hold and o[2] == 0 and present(r, c) is False:
+                    neg_peaks.append(max(o[1]) if o[1] else -1.0)
+            elif (
+                is_hold
+                and present(r, c) is False
+                and not any(obj["class"] == c for obj in r["objects"])
+            ):
+                row_alerts = _non_ignored_alerts(dets, r, c)
+                neg_peaks.append(max(row_alerts) if row_alerts else -1.0)
         limits[c] = f1s[c] = None
         if not positives:
+            if details is not None:
+                details[c] = {
+                    "status": "no_positives",
+                    "negative_rows": len(neg_peaks),
+                    "false_hold_rate": None,
+                    "max_false_hold_rate": max_false_hold_rate if is_hold else None,
+                }
+            continue
+        if is_hold and not neg_peaks and min_uncalibrated_hold_score is None:
+            f1s[c] = 0.0
+            if details is not None:
+                details[c] = {
+                    "status": "uncalibrated_hold_disabled",
+                    "reason": "no_negative_tune_rows",
+                    "negative_rows": 0,
+                    "false_hold_rate": None,
+                    "max_false_hold_rate": max_false_hold_rate,
+                }
             continue
         h = np.sort(np.array(hits, float))
         a = np.sort(np.array(alerts, float))
+        neg_arr = np.sort(np.array(neg_peaks, float)) if (is_hold and neg_peaks) else None
         best = 0.0
+        best_fhr = None
         for t in sorted(set(hits), reverse=True):
-            tp = len(h) - np.searchsorted(h, t)
-            fp = len(a) - np.searchsorted(a, t)
+            cand = max(1e-6, float(t) - 1e-6)
+            tp = len(h) - int(np.searchsorted(h, t))
+            fp = len(a) - int(np.searchsorted(a, t))
+            if is_hold:
+                if neg_arr is not None:
+                    false_holds = len(neg_arr) - int(
+                        np.searchsorted(neg_arr, cand, side="left")
+                    )
+                    fhr = false_holds / len(neg_arr)
+                    if fhr > max_false_hold_rate:
+                        continue
+                else:
+                    prec = tp / (tp + fp) if (tp + fp) else 0.0
+                    if cand < min_uncalibrated_hold_score or prec < 0.5:
+                        continue
+                    fhr = None
             f1 = 2 * tp / (2 * tp + fp + positives - tp)
             if f1 > best:
-                best, limits[c] = f1, max(1e-6, float(t) - 1e-6)
+                best, limits[c] = f1, cand
+                best_fhr = fhr if is_hold else None
         f1s[c] = best
+        if details is not None:
+            if limits[c] is None:
+                details[c] = {
+                    "status": "uncalibrated_hold_disabled" if is_hold else "no_hits",
+                    "reason": (
+                        "false_hold_rate_exceeded"
+                        if is_hold and neg_peaks
+                        else "below_uncalibrated_floor"
+                        if is_hold
+                        else "no_hits"
+                    ),
+                    "negative_rows": len(neg_peaks),
+                    "false_hold_rate": None,
+                    "max_false_hold_rate": max_false_hold_rate if is_hold else None,
+                }
+            else:
+                details[c] = {
+                    "status": "calibrated",
+                    "negative_rows": len(neg_peaks),
+                    "false_hold_rate": best_fhr,
+                    "max_false_hold_rate": max_false_hold_rate if is_hold else None,
+                }
     return limits, f1s
 
 
@@ -378,7 +481,9 @@ class Tune:
             self.items.append((enc.tobytes(), scales, img.shape))
 
 
-def predict_tune(model, tune, size, classes, torch, device, chunk=16):
+def predict_tune(
+    model, tune, size, classes, torch, device, chunk=16, multi_label=False
+):
     """Detections per tune row, and how many rows gave invalid model output."""
     model.eval()
     found = []
@@ -395,7 +500,15 @@ def predict_tune(model, tune, size, classes, torch, device, chunk=16):
             out = model(torch.from_numpy(imgs).to(device)).float().cpu().numpy()
             for pred, (_, scales, shape) in zip(out, part):
                 try:
-                    rows = onnx_detector.yolox_rows(pred[None], scales, shape, size, classes, FLOOR)
+                    rows = onnx_detector.yolox_rows(
+                        pred[None],
+                        scales,
+                        shape,
+                        size,
+                        classes,
+                        FLOOR,
+                        multi_label=multi_label,
+                    )
                 except (ValueError, OverflowError):
                     rows = []
                     invalid += 1
@@ -406,14 +519,21 @@ def predict_tune(model, tune, size, classes, torch, device, chunk=16):
 # ---------------------------------------------------------------- model
 
 
-def build(torch, num_classes):
+def build(torch, num_classes, neg_cls_weight=0.0):
     from yolox_vendor.yolo_head import YOLOXHead
     from yolox_vendor.yolo_pafpn import YOLOPAFPN
     from yolox_vendor.yolox import YOLOX
 
     in_channels = [256, 512, 1024]
     backbone = YOLOPAFPN(0.33, 0.25, in_channels=in_channels, act="silu", depthwise=True)
-    head = YOLOXHead(num_classes, 0.25, in_channels=in_channels, act="silu", depthwise=True)
+    head = YOLOXHead(
+        num_classes,
+        0.25,
+        in_channels=in_channels,
+        act="silu",
+        depthwise=True,
+        neg_cls_weight=neg_cls_weight,
+    )
     model = YOLOX(backbone, head)
     for m in model.modules():
         if isinstance(m, torch.nn.BatchNorm2d):
@@ -499,10 +619,22 @@ class EMA:
                     v.copy_(live[k])
 
 
+def _v2_options(args):
+    multi_label = bool(getattr(args, "multi_label", False))
+    max_fhr = getattr(args, "max_false_hold_rate", None)
+    if multi_label and max_fhr is None:
+        max_fhr = DEFAULT_MAX_FALSE_HOLD_RATE
+    neg_w = getattr(args, "neg_cls_weight", None)
+    if neg_w is None:
+        neg_w = 1.0 if multi_label else 0.0
+    return multi_label, max_fhr, float(neg_w)
+
+
 def fit(torch, size, train, tune, classes, coco, args, device, peaks):
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
-    model = build(torch, len(classes))
+    multi_label, max_fhr, neg_w = _v2_options(args)
+    model = build(torch, len(classes), neg_cls_weight=neg_w)
     init = initialise(model, coco)
     model.to(device)
     base = args.lr * args.batch / 64
@@ -541,8 +673,17 @@ def fit(torch, size, train, tune, classes, coco, args, device, peaks):
             losses.append(float(loss.detach().cpu()))
             step += 1
         trained = time.perf_counter()
-        dets, invalid = predict_tune(ema.model, tune, size, classes, torch, device)
-        limits, f1s = thresholds(dets, tune.rows, classes)
+        dets, invalid = predict_tune(
+            ema.model, tune, size, classes, torch, device, multi_label=multi_label
+        )
+        cal = {}
+        limits, f1s = thresholds(
+            dets,
+            tune.rows,
+            classes,
+            max_false_hold_rate=max_fhr,
+            details=cal if max_fhr is not None else None,
+        )
         score = None if invalid else metric(f1s)
         history.append(
             {
@@ -571,6 +712,7 @@ def fit(torch, size, train, tune, classes, coco, args, device, peaks):
                 "tune_mean_f1": score,
                 "tune_f1": f1s,
                 "thresholds": limits,
+                "calibration": cal if max_fhr is not None else None,
                 "state": {
                     k: v.detach().cpu().clone() for k, v in ema.model.state_dict().items()
                 },
@@ -725,11 +867,14 @@ def train(args):
         model = export(torch, chosen["state"], classes, chosen["size"], root / "model.onnx")
         data = (root / "model.onnx").read_bytes()
         key = onnx_detector.sha256(data)
+        multi_label, max_fhr, neg_w = _v2_options(args)
         settings = {
             "input_size": chosen["size"],
             "classes": classes,
             "thresholds": chosen["thresholds"],
         }
+        if multi_label:
+            settings["decode_mode"] = "multi_label"
         predictor = onnx_detector.finetuned(data, settings)
         gap = export_gap(torch, model, predictor, chosen["size"])
         if gap["score"] > 1e-3 or gap["box"] > 1e-2:
@@ -795,6 +940,13 @@ def train(args):
             "wall_seconds": time.perf_counter() - started,
             "peak_mib": {"rss": max(peaks["rss"], rss), "mps": max(peaks["mps"], mps)},
         }
+        if multi_label or max_fhr is not None or neg_w > 0:
+            record["calibration"] = {
+                "multi_label": multi_label,
+                "max_false_hold_rate": max_fhr,
+                "neg_cls_weight": neg_w,
+                "classes": chosen["calibration"],
+            }
         write_json(root / "run.json", record)
         result = subprocess.run(
             [sys.executable, str(HERE / "train_detector.py"), "--verify", str(root), "--sha256", key],
@@ -839,6 +991,26 @@ def parser():
     p.add_argument("--lr", type=float, default=0.01, help="learning rate per 64 images")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--steps-per-epoch", type=int, help="cap optimiser steps per epoch")
+    p.add_argument(
+        "--multi-label",
+        action="store_true",
+        help="v2: independent per-class sigmoid decoding, negative class supervision, "
+        "and bounded hold-class calibration (default max-false-hold-rate 0.05)",
+    )
+    p.add_argument(
+        "--max-false-hold-rate",
+        type=float,
+        default=None,
+        help="v2: cap frame-level false-hold rate on negative tune rows for hold classes "
+        "(defaults to 0.05 when --multi-label is set)",
+    )
+    p.add_argument(
+        "--neg-cls-weight",
+        type=float,
+        default=None,
+        help="v2: weight for hard-negative background class BCE loss "
+        "(defaults to 1.0 when --multi-label is set, 0.0 otherwise)",
+    )
     return p
 
 
@@ -859,6 +1031,10 @@ def main(argv=None):
         p.error("required: " + ", ".join("--" + n.replace("_", "-") for n in missing))
     if args.epochs < 1 or args.patience < 1 or args.batch < 1:
         p.error("epochs, patience and batch must be positive")
+    if args.max_false_hold_rate is not None and not (0.0 <= args.max_false_hold_rate <= 1.0):
+        p.error("--max-false-hold-rate must be in [0, 1]")
+    if args.neg_cls_weight is not None and args.neg_cls_weight < 0.0:
+        p.error("--neg-cls-weight must be non-negative")
     try:
         train(args)
     except ValueError as e:
