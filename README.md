@@ -10,13 +10,13 @@ It is a command line tool plus a [Claude Code skill](skill/roborock/SKILL.md). N
 
 ## What it can do
 
-- **See**: front camera stills, recent frames in one labelled image, and a map picture with a millimetre grid the agent can read coordinates from.
-- **Drive**: go to a room or map point (the robot plans the route), or short manual bursts for the last metre.
-- **Clean**: a room, a rectangle, a square around the robot, or a spot clean, in vacuum, mop or vacuum-and-mop mode with chosen suction and water.
-- **Check**: how much of an area the last job's path actually covered, with missed cells marked red on the map.
-- **Watch**: `roborock-agent watch` opens a live page with the camera stream, the map with the robot's position, its status, and agent activity, so you see what the agent sees. It is served on 127.0.0.1 only, never on your network.
+- **See**: front camera stills, stationary native-resolution 1:1 spot crops (`spot-inspect`), 360° in-place pivot scans (`spot-scan`), recent frames in one labelled image, and a map picture with a millimetre grid the agent can read coordinates from.
+- **Drive**: smooth single-glide open-floor standoff approaches (`approach`), well-spaced room viewpoints (`vantage-points`), room or point navigation (`go-to`), safe paused-job teardown (`cancel` / automatic `app_stop`), or short manual bursts when needed.
+- **Project & Clean**: project a verified camera pixel box from the robot's own camera + fresh LiDAR pose onto exact map millimetres (`project-box` + optional 4-point `calibrate`), then clean a room, a rectangle (`clean-zone`), a square around the robot, or a spot clean in vacuum, mop or vacuum-and-mop mode.
+- **Check**: how much of an area the last job's path actually covered, with missed cells marked red on the map, plus post-clean `spot-inspect` verification.
+- **Watch**: `roborock-agent watch` opens a live page on this machine with the camera stream, the map with the robot's position, its status, and agent activity, so you see what the agent sees. It is served on 127.0.0.1 only, never on your network.
 
-Tested on a Roborock Qrevo Edge 3 Pro (`roborock.vacuum.a296`). Robots using Roborock's V1 protocol with a camera should work; robots without a camera can still use status, maps, navigation and cleaning. The visual steering workflow below has only been exercised offline.
+Tested on a Roborock Qrevo Edge 3 Pro (`roborock.vacuum.a296`). Robots using Roborock's V1 protocol with a camera should work; robots without a camera can still use status, maps, navigation and cleaning. The visual steering and closed-loop spot-cleanup workflows below have only been exercised offline.
 
 ## Install
 
@@ -48,10 +48,15 @@ Your sign-in, camera pattern, nicknames and pictures live in `~/.roborock-agent`
 
 ```
 status | rooms | map [--room NAME] [--zone X0 Y0 X1 Y1] | look | camera-off | watch [--no-open]
+spot-inspect [--photo FILE] | spot-scan [--headings N] [--photo FILE]
+project-box LEFT TOP RIGHT BOTTOM [--margin-mm MM] [--from ID] [--heading N]
+calibrate [--points U,V=FWD,LEFT ...] [--width W] [--height H] [--verify] [--reset]
 observe [--wait SECONDS | --before ID | --end] | steer SPEED TURN MS --from ID
-go-to NAME | go-to --x X --y Y | move SPEED [TURN] [MS] | stop | dock
+go-to NAME | go-to --x X --y Y | approach [--room NAME | --x X --y Y] [--stop-at-mm MM] [--step-mm MM] [--max-hops N]
+vantage-points --room NAME [--max-points N] [--min-spacing-mm MM]
+move SPEED [TURN] [MS] | stop | cancel | dock
 mode [vacuum|mop|vac_and_mop] [--suction ...] [--water ...] [--route ...]
-clean-room NAME | clean-zone X0 Y0 X1 Y1 | clean-here [--size MM] | spot
+clean-room NAME [--repeats N] | clean-zone X0 Y0 X1 Y1 [--repeats N] | clean-here [--size MM] [--repeats N] | spot
 wait [--timeout S] | coverage X0 Y0 X1 Y1 | quit
 cloud [--url URL] [--token-stdin] | serve | service install|uninstall|status
 ```
@@ -61,6 +66,16 @@ Legacy `move` is capped at 0.3 m/s, 90°/s and 3 seconds. Visual `steer` rejects
 You can run `stop` from another terminal during `move` or `steer`. Once the helper receives it, it interrupts the startup or burst wait, cancels pending manual moves and requests an end to manual driving. Outside manual mode, `stop` pauses the robot. Treat an interruption as possible motion even when the command reports an error.
 
 A write already in progress can delay `stop`. A connection failure or cloud rate limit can leave the stop unconfirmed. The helper reports the error and does not retry the write. After an unconfirmed manual command, the helper blocks further moves until a successful `stop`. Check the robot before driving again. A successful reply confirms the command only. There is no guaranteed physical stopping time or distance.
+
+## Closed-loop spot cleanup
+
+For a spill or mess described by text or a phone photo, separate the **coarse initial photo guess** from **exact robot-camera lock-on**:
+
+1. **Coarse approach (single smooth glide):** Infer the room and rough landmark from the photo and `map [--room NAME]` (or list open-floor viewpoints with `vantage-points --room NAME`), then run `roborock-agent approach --x X --y Y --stop-at-mm 1000` (or `--room NAME`) for one continuous smooth LiDAR glide to an open-floor standoff ~1.0 m short. If a prior job was `paused`, `approach`, `go-to`, and cleaning commands automatically send `app_stop` and confirm `idle` first so firmware never falls back to a whole-home clean; `cancel` aborts a paused or active job explicitly without docking.
+2. **Stationary inspect and miss recovery:** Run `roborock-agent spot-inspect [--photo FILE]` while stationary to pre-screen the floor locally and save an annotated overview plus 1:1 native-resolution crops (`0600` files in this machine's private sheet directory; reference photo paths are never sent to the helper or logged in Live). If the arrival heading faces away or the photo guess was 1–2 m off, run stationary 360° `roborock-agent spot-scan --headings 4 [--photo FILE]`. If all 360° at Vantage 1 is clear, glide smoothly to Vantage 2/3 from `vantage-points` (stopping to ask after at most 3 vantages). If spotted at `1.8–2.8 m` (`reapproach_only: true`), make one smooth `approach` glide to its `reapproach_mm` 1.0 m standoff and inspect again.
+3. **Stationary crop decision and projection:** Read the 1:1 crop once to classify dry debris (`vacuum`), dried stain (`mop`), or wet liquid / cable / pet hazard (`stop` / `cancel` and alert the person — never vacuum liquids). Once confirmed safe within 1.8 m, run `roborock-agent project-box LEFT TOP RIGHT BOTTOM --from ID [--heading K] [--margin-mm 300]` to map the pixel box from the **robot's own camera + fresh stationary LiDAR pose** into a padded `[x0, y0, x1, y1]` zone (minimum 600×600 mm by default; stale poses and horizon boxes are refused). Optional 4-point local floor calibration can be stored on this machine with `roborock-agent calibrate --points ...`.
+4. **Targeted clean and coverage:** Run `mode` (`vacuum` or `mop`), `clean-zone X0 Y0 X1 Y1 --repeats 2`, `wait`, and `coverage X0 Y0 X1 Y1`.
+5. **Post-clean check and dock:** Run a post-clean `spot-inspect` to confirm the mess cleared, then `observe --end` (if observation was used), `camera-off`, and `dock`.
 
 ## Steer by sight
 
@@ -79,7 +94,7 @@ The helper samples the shared decoded stream about twice a second regardless of 
 
 The helper keeps the last eight sheets in private output (0600). Read each promptly. Ending observation, 120 seconds without an observation or steering request, preview replacement, successful camera-off or orderly shutdown clears the history and sheets. Sampling never extends camera idle time. After a crash, files can remain until the next helper start cleans them. Old IDs no longer work. Verify the robot is stopped before starting again. No camera, an old helper or unavailable video means no visual steering. Use matching CLI, skill and helper versions. Roll back together only when safely idle after ending observation and closing viewers.
 
-For an offline rehearsal in an existing development environment with dependencies available, run `PYTHONPATH=src python -m unittest discover -s tests -p test_journey.py -v`. Each run varies synthetic scenes, uses a temporary home and a simulated robot behind a Unix socket, and reads the real CLI's JPEGs with Pillow. Set `SYNTHETIC_SHEETS` to an existing private scratch directory to retain the synthetic sheets locally. This measures local tools only. No Claude session or physical device takes part.
+For offline rehearsals in an existing development environment on this local machine with dependencies available, run `PYTHONPATH=src python -m unittest discover -s tests -p "test_*journey.py" -v` (covering both `test_journey.py` for visual steering and `test_spot_journey.py` for the closed-loop spot-cleanup workflow). Each run varies synthetic scenes, uses a temporary home and a simulated robot behind a Unix socket, and reads the real CLI's JPEGs with Pillow. Set `SYNTHETIC_SHEETS` to an existing private scratch directory to retain the synthetic sheets locally. This measures local tools only. No Claude session or physical device takes part.
 
 ## Watch from anywhere (optional)
 
