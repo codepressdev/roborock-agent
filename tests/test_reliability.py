@@ -740,7 +740,32 @@ class Reliability(unittest.IsolatedAsyncioTestCase):
             loop.sleep = AsyncMock()
             await self.r.clean_here()
         self.assertEqual([op for _, _, op in self.trace],
-                         ["app_rc_end", C.GET_MAP_V1, C.GET_ROOM_MAPPING, "app_zoned_clean"])
+                         ["app_rc_end", C.GET_MAP_V1, C.GET_ROOM_MAPPING, C.GET_STATUS, "app_zoned_clean"])
+
+    async def test_paused_job_teardown_and_cloud_busy_fail_closed_over_channel(self):
+        self.r.v1.status.state_name = "paused"
+        orig_wire = self.wire
+
+        async def wire_with_stop(strategy, request, logger):
+            res = await orig_wire(strategy, request, logger)
+            if request.method == "app_stop":
+                self.r.v1.status.state_name = "idle"
+            return res
+
+        with patch.object(RpcChannel, "_send_rpc", side_effect=wire_with_stop):
+            await self.r.clean_zone(0, 0, 1000, 1000)
+        self.assertEqual([op for _, _, op in self.trace],
+                         [C.GET_STATUS, "app_stop", C.GET_STATUS, "app_zoned_clean"])
+
+        # CloudBusy on MQTT app_stop fails closed with zero app_zoned_clean
+        self.trace.clear()
+        self.lan.is_connected = False
+        self.r.v1.status.state_name = "paused"
+        self.responses["app_stop"] = self.timeout
+        with self.assertRaises(transport.CloudBusy):
+            await self.r.clean_zone(0, 0, 1000, 1000)
+        self.assertNotIn("app_zoned_clean", [op for _, _, op in self.trace])
+        self.assertGreater(self.r.cloud.retry_s, 0)
 
     async def test_busy_robot_without_preview_still_gets_a_map(self):
         self.camera()
