@@ -24,7 +24,17 @@ CLOCK = time.perf_counter_ns
 STAGES = ("decode", "proposal", "scoring", "tracking", "hazard", "total")
 
 
-def sequence(rows, window, numbers, version, matcher, detector, skip):
+def sequence(
+    rows,
+    window,
+    numbers,
+    version,
+    matcher,
+    detector,
+    skip,
+    lazy_hazard=False,
+    floor_v2=False,
+):
     start = ready = WINDOWS[window][0] * STEP
     previous = pixels = shape = prior = last_tick = last_receipt = None
     matcher.reset()
@@ -45,6 +55,8 @@ def sequence(rows, window, numbers, version, matcher, detector, skip):
             floor=None,
             displacement=None,
         )
+        if lazy_hazard:
+            result["hazard_skipped"] = False
         if not frame or receipt < start:
             invalid = "no_frame"
         elif gap or (last_tick is not None and tick - last_tick != STEP):
@@ -84,7 +96,14 @@ def sequence(rows, window, numbers, version, matcher, detector, skip):
                 watch = fresh_real.Watch(costs, CLOCK)
                 try:
                     result = guidance_replay.observe(
-                        image, sample, matcher, detector, prior, watch
+                        image,
+                        sample,
+                        matcher,
+                        detector,
+                        prior,
+                        watch,
+                        lazy_hazard=lazy_hazard,
+                        floor_v2=floor_v2,
                     )
                     if result["floor"]["model_problem"]:
                         invalid = "failure"
@@ -229,6 +248,9 @@ def run_window(
     audit_dir,
     labels,
     probe=None,
+    lazy_hazard=False,
+    floor_v2=False,
+    hazard_spec=None,
 ):
     numbers = {
         i * STEP: n
@@ -242,7 +264,11 @@ def run_window(
         matcher = fresh_real.DetectorMatcher(model, ref)
     else:
         matcher = TimedMatcher(arm, model, ref)
-    network = hazards.Detector(detector)
+    if hazard_spec is not None:
+        h_model, h_path, h_pin = hazard_spec
+        network = hazards.fast_detector(h_path, pin=h_pin, model=h_model)
+    else:
+        network = hazards.Detector(detector)
     require(network.problem is None)
     if probe is not None:
         threads = fresh_real.single_thread()
@@ -250,7 +276,19 @@ def run_window(
     rows = compare.frame_rows(paths, set(excluded), window, selected)
     begin = CLOCK()
     try:
-        events = list(sequence(rows, window, numbers, version, matcher, network, skip))
+        events = list(
+            sequence(
+                rows,
+                window,
+                numbers,
+                version,
+                matcher,
+                network,
+                skip,
+                lazy_hazard=lazy_hazard,
+                floor_v2=floor_v2,
+            )
+        )
     finally:
         rows.close()
     elapsed = CLOCK() - begin
@@ -274,26 +312,26 @@ def run_window(
     )
     table["timing"] = timing(events, elapsed)
     if probe is not None:
+        keys = (
+            "tick_ns",
+            "invalid",
+            "reason",
+            "target",
+            "track",
+            "floor",
+            "pre_expiry",
+            "age_ns",
+            "costs",
+            "motion_authorized",
+        )
+        if lazy_hazard:
+            keys = (*keys, "hazard_skipped")
         probe.update(
             startup_ns=startup,
             threads=threads,
             labs=labs,
             events=[
-                {
-                    k: e[k]
-                    for k in (
-                        "tick_ns",
-                        "invalid",
-                        "reason",
-                        "target",
-                        "track",
-                        "floor",
-                        "pre_expiry",
-                        "age_ns",
-                        "costs",
-                        "motion_authorized",
-                    )
-                }
+                {k: e[k] for k in keys}
                 for e in events[int(start > 0) :]
             ],
         )
@@ -350,6 +388,9 @@ def run(root, args, arms, real=None):
         entries = []
         partials = {}
         order = [(k, skip) for k in arms for skip in (False, True)]
+        lazy_hazard = bool(getattr(args, "lazy_hazard", False))
+        floor_v2 = bool(getattr(args, "floor_v2", False))
+        hazard_spec = getattr(args, "fast_hazard", None)
         for repeat, pairs in enumerate((order, reversed(order)), 1):
             for arm, skip in pairs:
                 probes = {w: {} for w in WINDOWS} if real is not None else {}
@@ -370,6 +411,9 @@ def run(root, args, arms, real=None):
                         labs,
                         audit_dir,
                         labels[w],
+                        lazy_hazard=lazy_hazard,
+                        floor_v2=floor_v2,
+                        hazard_spec=hazard_spec,
                         **extra.get(w, {}),
                     )
                     for w in WINDOWS

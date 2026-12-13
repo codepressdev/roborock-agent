@@ -146,6 +146,74 @@ class HazardsDecode(unittest.TestCase):
         with self.assertRaises(ValueError):
             hazards.boxes(pred, (1, 1), (416, 416))  # wrong grid and class count
 
+    def test_multi_label_decodes_overlapping_classes_without_argmax_masking(self):
+        grid = hazards.anchors(416)
+        pred = np.zeros((1, len(grid), 7), np.float32)
+        names = {0: "litter", 1: "liquid_stain"}
+        # Anchor 100 fires strongly for BOTH litter and liquid_stain at the same box.
+        k = 100
+        pred[0, k, :2] = [0.5, 0.5]
+        pred[0, k, 2:4] = [1.5, 1.5]
+        pred[0, k, 4] = 0.90
+        pred[0, k, 5] = 0.85  # litter: 0.765
+        pred[0, k, 6] = 0.65  # liquid_stain: 0.585
+        # Neighbor anchor 101 overlaps k closely with lower liquid_stain score:
+        # per-class NMS should suppress duplicate liquid_stain while keeping both classes.
+        pred[0, k + 1, :2] = [-0.4, 0.5]
+        pred[0, k + 1, 2:4] = [1.5, 1.5]
+        pred[0, k + 1, 4] = 0.80
+        pred[0, k + 1, 5] = 0.10
+        pred[0, k + 1, 6] = 0.50  # liquid_stain: 0.400 (suppressed by k's 0.585)
+
+        single = hazards.boxes(
+            pred, (1.0, 1.0), (416, 416), grid=grid, num_classes=2,
+            threshold=0.20, nms_score=0.1999, names=names, multi_label=False,
+        )
+        # Single-label argmax drops liquid_stain on anchor k, letting weaker k+1 win
+        # or completely masking co-located liquid_stain when alone.
+        single_k = [d for d in single if d["score"] > 0.5]
+        self.assertEqual([d["kind"] for d in single_k], ["litter"])
+
+        multi = hazards.boxes(
+            pred, (1.0, 1.0), (416, 416), grid=grid, num_classes=2,
+            threshold=0.20, nms_score=0.1999, names=names, multi_label=True,
+        )
+        by_kind = {d["kind"]: d for d in multi}
+        self.assertEqual(len(multi), 2)
+        self.assertEqual(set(by_kind), {"litter", "liquid_stain"})
+        self.assertAlmostEqual(by_kind["litter"]["score"], 0.90 * 0.85, places=4)
+        self.assertAlmostEqual(by_kind["liquid_stain"]["score"], 0.90 * 0.65, places=4)
+        self.assertEqual(by_kind["litter"]["box"], by_kind["liquid_stain"]["box"])
+
+        rows = onnx_detector.yolox_rows(
+            pred, (1.0, 1.0), (416, 416), 416, ["litter", "liquid_stain"], 0.20, multi_label=True
+        )
+        self.assertEqual({r[0] for r in rows}, {"litter", "liquid_stain"})
+
+        # Verify decode_mode validation in onnx_detector.finetuned.
+        with mock.patch.object(onnx_detector, "net_from_bytes", return_value=mock.Mock()):
+            p_single = onnx_detector.finetuned(
+                b"x",
+                {"input_size": 416, "classes": ["litter", "liquid_stain"],
+                 "thresholds": {"litter": 0.2, "liquid_stain": 0.2}},
+            )
+            self.assertFalse(p_single.multi_label)
+            p_multi = onnx_detector.finetuned(
+                b"x",
+                {"input_size": 416, "classes": ["litter", "liquid_stain"],
+                 "thresholds": {"litter": 0.2, "liquid_stain": 0.2},
+                 "decode_mode": "multi_label"},
+            )
+            self.assertTrue(p_multi.multi_label)
+            dec_multi = p_multi.decode([pred], (1.0, 1.0), (416, 416))
+            self.assertEqual({r[0] for r in dec_multi}, {"litter", "liquid_stain"})
+            with self.assertRaises(ValueError):
+                onnx_detector.finetuned(
+                    b"x",
+                    {"input_size": 416, "classes": ["litter"],
+                     "thresholds": {"litter": 0.2}, "decode_mode": "unknown"},
+                )
+
 
 def zip_checkpoint(pkl, extra=()):
     buf = io.BytesIO()
@@ -453,6 +521,26 @@ class ZeroShot(unittest.TestCase):
         self.assertTrue(want)
         self.assertEqual(predictor(img), [(d["kind"], d["score"], d["box"]) for d in want])
 
+    def test_fast_416px_hazard_detectors(self):
+        img = onnx_detector.fixtures()[4]
+        for model in ("yolox_nano", "nanodet"):
+            weight, data, path = self.models[model]
+            pin = detector_weights.sha256(data)
+            det = hazards.fast_detector(path, pin=pin, model=model, threshold=1e-6)
+            self.assertIsNone(det.problem, model)
+            found, err = det.infer(img)
+            self.assertIsNone(err)
+            self.assertTrue(found, model)
+            for item in found:
+                self.assertIn("kind", item)
+                self.assertIn("score", item)
+                self.assertIn("box", item)
+            bad = hazards.fast_detector(path, pin="0" * 64, model=model)
+            self.assertEqual(bad.problem, "invalid_model")
+            self.assertEqual(bad.infer(img), ([], "invalid_model"))
+        with self.assertRaises(ValueError):
+            hazards.fast_detector(self.models["yolox_nano"][2], pin="0" * 64, model="unknown")
+
 
 # ---------------------------------------------------------------- training
 
@@ -714,6 +802,57 @@ class Training(unittest.TestCase):
         self.assertEqual(train_detector.plan("fict", [], False, True)["classes"],
                          ["loose", "mark"])
 
+    def test_neg_cls_weight_supplies_negative_gradients_on_clean_frames(self):
+        torch.manual_seed(0)
+        imgs = torch.zeros(1, 3, 64, 64)
+        labels = torch.zeros(1, 1, 5)  # zero ground-truth objects (clean liquid frame)
+        known = torch.tensor([[0.0, 1.0]])  # litter unknown, liquid_stain known absent
+        ignore = torch.zeros(1, 1, 4)
+
+        def run_head(neg_w):
+            torch.manual_seed(5)
+            model = train_detector.build(torch, 2, neg_cls_weight=neg_w)
+            # Push class logits high to simulate unchecked drift.
+            with torch.no_grad():
+                for conv in model.head.cls_preds:
+                    conv.bias.fill_(2.0)
+            model.train()
+            out = model(imgs, labels, known, ignore)
+            out["cls_loss"].backward()
+            grads = [conv.bias.grad.detach().clone() if conv.bias.grad is not None else torch.zeros(2)
+                     for conv in model.head.cls_preds]
+            return float(out["cls_loss"].item()), grads
+
+        v1_loss, v1_grads = run_head(0.0)
+        v2_loss, v2_grads = run_head(1.0)
+        self.assertEqual(v1_loss, 0.0)
+        self.assertTrue(all(torch.all(g == 0) for g in v1_grads))
+        self.assertGreater(v2_loss, 0.5)
+        # Positive gradient on positive logits => gradient descent pushes logits DOWN.
+        self.assertTrue(any(g[1].item() > 0.0 for g in v2_grads))
+        # Unknown class (litter, known=0.0) receives strictly zero gradient.
+        self.assertTrue(all(g[0].item() == 0.0 for g in v2_grads))
+
+    def test_v2_multi_label_cpu_train_export_verify(self):
+        argv = self.args("v2e2e", arm="real", allow_unlicensed="hd10k",
+                         manifest=[self.hd10k, self.taco],
+                         manifest_sha256=[self.hd10k_pin, self.taco_pin]) + [
+            "--multi-label", "--max-false-hold-rate", "0.05",
+        ]
+        code, _ = self.run_main(argv)
+        self.assertEqual(code, 0)
+        run = self.root / "v2e2e"
+        self.assertTrue((run / "COMPLETE").exists())
+        info = json.loads((run / "run.json").read_text())
+        self.assertEqual(info["decode_mode"], "multi_label")
+        self.assertEqual(info["calibration"]["max_false_hold_rate"], 0.05)
+        self.assertEqual(info["calibration"]["neg_cls_weight"], 1.0)
+        pin = info["onnx_sha256"]
+        predictor = onnx_detector.load(run, pin)
+        self.assertTrue(predictor.multi_label)
+        verified = onnx_detector.verify(run, pin)
+        self.assertTrue(verified["predictions_match"])
+
 
 def row_only(*args, **kw):
     return make_row(*args, **kw)[0]
@@ -785,6 +924,106 @@ class Selection(unittest.TestCase):
                 raise RuntimeError
         with self.assertRaises(ValueError):
             onnx_detector.load(out, "0" * 64)
+
+    def test_bounded_false_hold_calibration_prevents_collapse(self):
+        classes = ["litter", "liquid_stain"]
+        # 20 dry tune frames where liquid_stain fires weakly (0.01..0.15) on every frame.
+        dry_rows = [
+            row_only(
+                f"dry-{i}", "hd10k", "tune", self.rng,
+                present={"litter": False, "liquid_stain": False},
+            )
+            for i in range(20)
+        ]
+        dry_scores = [0.01 + 0.007 * i for i in range(19)] + [0.15]  # max=0.15, 19th=0.136
+        dry_dets = [[("liquid_stain", s, [10, 10, 30, 30])] for s in dry_scores]
+
+        # 4 wet tune frames: one weak hit at 0.015 (tempts 0.010 collapse) + 3 clean hits >= 0.55.
+        wet_rows = [
+            row_only(
+                f"wet-{i}", "hd10k", "tune", self.rng,
+                [("liquid_stain", (10, 10, 40, 40))],
+                present={"litter": "unknown", "liquid_stain": True},
+            )
+            for i in range(4)
+        ]
+        wet_dets = [
+            [("liquid_stain", 0.015, [12, 12, 38, 38])],
+            [("liquid_stain", 0.55, [12, 12, 38, 38])],
+            [("liquid_stain", 0.72, [12, 12, 38, 38])],
+            [("liquid_stain", 0.84, [12, 12, 38, 38])],
+        ]
+        # 2 litter tune frames to ensure litter calibration stays unaffected.
+        lit_rows = [
+            row_only(
+                f"lit-{i}", "hd10k", "tune", self.rng,
+                [("litter", (20, 20, 50, 50))],
+                present={"litter": True, "liquid_stain": "unknown"},
+            )
+            for i in range(2)
+        ]
+        lit_dets = [[("litter", 0.75, [22, 22, 48, 48])], [("litter", 0.80, [22, 22, 48, 48])]]
+
+        rows = dry_rows + wet_rows + lit_rows
+        dets = dry_dets + wet_dets + lit_dets
+
+        # Bounded v2 calibration enforces <= 5% dry-frame false holds (at most 1 of 20).
+        cal = {}
+        limits_v2, f1s_v2 = train_detector.thresholds(
+            dets, rows, classes, max_false_hold_rate=0.05, details=cal
+        )
+        self.assertIsNotNone(limits_v2["liquid_stain"])
+        self.assertGreater(limits_v2["liquid_stain"], 0.14)
+        self.assertLessEqual(cal["liquid_stain"]["false_hold_rate"], 0.05)
+        self.assertEqual(cal["liquid_stain"]["status"], "calibrated")
+        self.assertEqual(cal["liquid_stain"]["negative_rows"], 20)
+        # Count actual dry-frame false holds at the chosen threshold.
+        actual_fhr = sum(s >= limits_v2["liquid_stain"] for s in dry_scores) / len(dry_scores)
+        self.assertLessEqual(actual_fhr, 0.05)
+        self.assertAlmostEqual(limits_v2["litter"], 0.75, places=5)
+        self.assertEqual(f1s_v2["litter"], 1.0)
+
+        # Inseparable case: all wet hits sit below dry noise (<= 0.08 while dry fires up to 0.15).
+        insep_wet_dets = [
+            [("liquid_stain", s, [12, 12, 38, 38])] for s in (0.015, 0.03, 0.05, 0.08)
+        ]
+        cal_insep = {}
+        limits_insep, f1s_insep = train_detector.thresholds(
+            dry_dets + insep_wet_dets + lit_dets,
+            rows,
+            classes,
+            max_false_hold_rate=0.05,
+            details=cal_insep,
+        )
+        self.assertIsNone(limits_insep["liquid_stain"])
+        self.assertEqual(f1s_insep["liquid_stain"], 0.0)
+        self.assertEqual(cal_insep["liquid_stain"]["status"], "uncalibrated_hold_disabled")
+
+        # Zero negative tune rows for liquid_stain: v1 collapses to ~0.015,
+        # whereas v2 disables the uncalibrated head cleanly instead of emitting 0.010.
+        limits_v1_pos, _ = train_detector.thresholds(wet_dets, wet_rows, ["liquid_stain"])
+        self.assertLess(limits_v1_pos["liquid_stain"], 0.02)
+        cal_noneg = {}
+        limits_v2_pos, _ = train_detector.thresholds(
+            wet_dets, wet_rows, ["liquid_stain"], max_false_hold_rate=0.05, details=cal_noneg
+        )
+        self.assertIsNone(limits_v2_pos["liquid_stain"])
+        self.assertEqual(cal_noneg["liquid_stain"]["status"], "uncalibrated_hold_disabled")
+        self.assertEqual(cal_noneg["liquid_stain"]["reason"], "no_negative_tune_rows")
+
+        # Optional explicit score floor allows calibrated cut when precision >= 0.5.
+        cal_floor = {}
+        limits_floor, _ = train_detector.thresholds(
+            wet_dets,
+            wet_rows,
+            ["liquid_stain"],
+            max_false_hold_rate=0.05,
+            min_uncalibrated_hold_score=0.50,
+            details=cal_floor,
+        )
+        self.assertIsNotNone(limits_floor["liquid_stain"])
+        self.assertGreaterEqual(limits_floor["liquid_stain"], 0.50)
+        self.assertEqual(cal_floor["liquid_stain"]["status"], "calibrated")
 
 
 if __name__ == "__main__":

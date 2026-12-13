@@ -733,6 +733,65 @@ class Masks(Temp):
         notes = json.loads((root / "manifest.json").read_bytes())["notes"]
         self.assertEqual((notes["soft_edge_masks"], notes["gray_empty_masks"]), (1, 1))
 
+    def test_hd10k_empty_masks_negative_opt_in(self):
+        import train_detector
+
+        members = hd10k_members()
+        # Add an all-zero grayscale mask to TRAIN_LIQUID[1] (which had no mask file).
+        rec, chunk = TRAIN_LIQUID[1][:2]
+        stem_gray = name(rec, chunk, NS + 6)
+        members[f"{TOP}train/liquid_dirts/liquid_dirts_masks/scene_1/{stem_gray}.png"] = png(
+            np.zeros((H, W), np.uint8)
+        )
+        # Add an extra liquid frame with an all-zero RGB mask, a soft-only mask, and a missing mask.
+        extra_rec = TRAIN_LIQUID[1][0]
+        stem_rgb = name(extra_rec, 2, NS + 20)
+        stem_soft = name(extra_rec, 2, NS + 21)
+        stem_missing = name(extra_rec, 2, NS + 22)
+        for seed, stem in ((20, stem_rgb), (21, stem_soft), (22, stem_missing)):
+            members[f"{TOP}train/liquid_dirts/images/scene_1/{stem}.jpg"] = jpeg(seed)
+        members[f"{TOP}train/liquid_dirts/liquid_dirts_masks/scene_1/{stem_rgb}.png"] = liquid_mask([])
+        soft = np.zeros((H, W, 3), np.uint8)
+        soft[20:26, 20:26, 2] = 90
+        members[f"{TOP}train/liquid_dirts/liquid_dirts_masks/scene_1/{stem_soft}.png"] = png(soft)
+
+        # Default v1 behavior leaves all train empty masks as unknown.
+        with patch("sys.stdout", io.StringIO()):
+            v1_root, v1_key = self.build_hd10k(members, out="v1-empty")
+        v1_rows = {Path(r["path"]).stem: r for r in realdata.load(v1_root, v1_key)}
+        self.assertEqual(v1_rows[stem_gray]["present"], {"litter": "unknown", "liquid_stain": "unknown"})
+        self.assertEqual(v1_rows[stem_rgb]["present"], {"litter": "unknown", "liquid_stain": "unknown"})
+        self.assertNotIn("hd10k_empty_masks_negative", json.loads((v1_root / "manifest.json").read_bytes())["options"])
+
+        # Opt-in v2 marks verified all-zero masks as liquid_stain=False while keeping
+        # soft-only, missing-mask, and solid-folder empty frames unknown.
+        with patch("sys.stdout", io.StringIO()):
+            v2_root, v2_key = self.build_hd10k(
+                members, out="v2-empty", hd10k_empty_masks_negative=True
+            )
+        v2_doc = json.loads((v2_root / "manifest.json").read_bytes())
+        v2_rows = {Path(r["path"]).stem: r for r in realdata.load(v2_root, v2_key)}
+        self.assertTrue(v2_doc["options"]["hd10k_empty_masks_negative"])
+        self.assertEqual(v2_doc["notes"]["empty_liquid_mask_negatives"], 2)
+        for stem in (stem_gray, stem_rgb):
+            self.assertEqual(v2_rows[stem]["present"], {"litter": "unknown", "liquid_stain": False})
+            self.assertEqual(v2_rows[stem]["clean"], "unknown")
+        self.assertEqual(v2_rows[stem_soft]["present"], {"litter": "unknown", "liquid_stain": "unknown"})
+        self.assertEqual(v2_rows[stem_missing]["present"], {"litter": "unknown", "liquid_stain": "unknown"})
+        solid_empty = name(*TRAIN_SOLID[1][:2], NS + 2)
+        self.assertEqual(v2_rows[solid_empty]["present"], {"litter": "unknown", "liquid_stain": "unknown"})
+
+        # Verified empty-mask liquid negatives are retained by train_detector.select()
+        # instead of being dropped as all_unknown, and receive known=[0.0, 1.0].
+        keep, _, _ = train_detector.select(
+            list(v2_rows.values()), {"hd10k"}, ["litter", "liquid_stain"]
+        )
+        kept_ids = {Path(r["path"]).stem for r in keep["train"] + keep["tune"]}
+        self.assertIn(stem_gray, kept_ids)
+        self.assertIn(stem_rgb, kept_ids)
+        self.assertNotIn(stem_missing, kept_ids)
+        self.assertEqual(train_detector.known(v2_rows[stem_gray], ["litter", "liquid_stain"]), [0.0, 1.0])
+
 
 class TACO(Temp):
     def run_taco(self, out, members=None, **kw):

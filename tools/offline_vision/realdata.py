@@ -602,7 +602,7 @@ def hd10k_root(data):
     return candidates[0]
 
 
-def hd10k_frames(root, data, notes):
+def hd10k_frames(root, data, notes, empty_masks_negative=False):
     """Yield (split_pool, row-without-split, thumb) for every HD10K image."""
     expect_dirs(root, ("train", "test"), "the dataset root")
     plans = []
@@ -666,6 +666,18 @@ def hd10k_frames(root, data, notes):
                     known = set(REAL_CLASSES)
                     if stem not in boxes or stem not in masks:
                         notes["test_frames_missing_a_label_file"] += 1
+                elif (
+                    empty_masks_negative
+                    and kind == "liquid"
+                    and stem in masks
+                    and not objects
+                    and not ignore
+                ):
+                    # Opt-in v2: a verified all-zero liquid mask (no objects
+                    # and no soft edges) explicitly marks liquid_stain absent
+                    # while keeping litter unknown.
+                    known = {"liquid_stain"}
+                    notes["empty_liquid_mask_negatives"] += 1
                 else:
                     # A train key-frame without labels is unknown, never clean,
                     # and the other class was never annotated.
@@ -692,8 +704,11 @@ def hd10k_frames(root, data, notes):
 
 def parse_hd10k(data, options, notes):
     root = hd10k_root(data)
+    empty_masks_negative = bool(options.get("hd10k_empty_masks_negative", False))
     rows, thumbs, pools, ns, dates = [], [], [], [], {}
-    for pool, match, row, thumb in hd10k_frames(root, data, notes):
+    for pool, match, row, thumb in hd10k_frames(
+        root, data, notes, empty_masks_negative=empty_masks_negative
+    ):
         rows.append(row)
         thumbs.append(thumb)
         pools.append(pool)
@@ -1198,6 +1213,7 @@ def build(
     tune_fraction=0.15,
     test_fraction=0.2,
     taco_scene="all",
+    hd10k_empty_masks_negative=False,
 ):
     source = registry.get(source_id, allow_unlicensed)
     if source.id not in PARSERS:
@@ -1216,6 +1232,8 @@ def build(
         "taco_scene": taco_scene,
         "allow_unlicensed": sorted(set(allow_unlicensed)),
     }
+    if hd10k_empty_masks_negative:
+        options["hd10k_empty_masks_negative"] = True
     with output(out) as root:
         data = root / "data"
         data.mkdir(mode=0o700)
@@ -1407,6 +1425,12 @@ def main(argv=None):
     b.add_argument("--seed", type=int, default=0)
     b.add_argument("--tune-fraction", type=float, default=0.15)
     b.add_argument("--test-fraction", type=float, default=0.2)
+    b.add_argument(
+        "--hd10k-empty-masks-negative",
+        action="store_true",
+        help="record present['liquid_stain']=False on HD10K train/liquid_dirts "
+        "frames with verified all-zero liquid masks (opt-in v2)",
+    )
     k = sub.add_parser("pack", help="map the fictional pack to the manifest schema")
     k.add_argument("--pack", required=True)
     k.add_argument("--sha256", required=True)
@@ -1429,6 +1453,7 @@ def main(argv=None):
                 a.tune_fraction,
                 a.test_fraction,
                 a.taco_scene,
+                hd10k_empty_masks_negative=a.hd10k_empty_masks_negative,
             )
         else:
             pack(a.pack, a.sha256, a.out)

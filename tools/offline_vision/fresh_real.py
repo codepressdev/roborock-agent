@@ -74,6 +74,20 @@ CAVEATS = [
 ]
 
 
+HAZARD_MODELS = ("yolox_nano", "nanodet", "yolox_s")
+
+
+def fast_hazard_spec(text):
+    """MODEL=PATH:PIN for opt-in v2 fast hazard detectors."""
+    name, eq, rest = text.partition("=")
+    path, colon, pin = rest.rpartition(":")
+    if name not in HAZARD_MODELS or not eq or not colon or not path or not pin:
+        raise argparse.ArgumentTypeError(
+            "expected MODEL=PATH:PIN with MODEL in " + ", ".join(HAZARD_MODELS)
+        )
+    return name, Path(path), pin
+
+
 def spec(text):
     """NAME=PATH:PIN for argparse. The path is a run directory or ONNX file."""
     name, eq, rest = text.partition("=")
@@ -365,7 +379,7 @@ def profile(events):
     read = [e["costs"]["decode"] for e in events if "decode" in e["costs"]]
     ages = [e["age_ns"] for e in events if e["age_ns"] is not None]
     over = sum(a > MAX_AGE for a in ages)
-    return dict(
+    out = dict(
         ticks=len(ran),
         read_only=len(read) - len(ran),
         not_read=len(events) - len(read),
@@ -376,6 +390,9 @@ def profile(events):
         over_limit=over,
         over_limit_share=over / len(ages) if ages else None,
     )
+    if any("hazard_skipped" in e for e in events):
+        out["hazard_skipped"] = sum(bool(e.get("hazard_skipped")) for e in events)
+    return out
 
 
 def merge(tables):

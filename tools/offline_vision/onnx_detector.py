@@ -51,12 +51,13 @@ def forward(net, blob):
 class Predictor:
     """prepare(img) -> (blob, scales); decode(outputs, scales, shape) -> rows."""
 
-    def __init__(self, net, prepare, decode, classes, size=None):
+    def __init__(self, net, prepare, decode, classes, size=None, multi_label=False):
         self.net = net
         self.size = size
         self.prepare = prepare
         self.decode = decode
         self.classes = tuple(classes)
+        self.multi_label = bool(multi_label)
 
     def raw(self, img):
         blob, scales = self.prepare(img)
@@ -71,7 +72,7 @@ class Predictor:
     __call__ = predict
 
 
-def yolox_rows(pred, scales, shape, size, names, threshold):
+def yolox_rows(pred, scales, shape, size, names, threshold, multi_label=False):
     found = boxes(
         pred,
         scales,
@@ -81,6 +82,7 @@ def yolox_rows(pred, scales, shape, size, names, threshold):
         threshold=threshold,
         nms_score=max(0.0, threshold - 1e-4),
         names=dict(enumerate(names)),
+        multi_label=multi_label,
     )
     return [(d["kind"], d["score"], d["box"]) for d in found]
 
@@ -90,14 +92,17 @@ def finetuned(data, info):
     size = int(info["input_size"])
     names = list(info["classes"])
     limits = info["thresholds"]
+    decode_mode = info.get("decode_mode", "single_label")
     if (
         size % 32
         or not 64 <= size <= 1024
         or not names
         or set(limits) != set(names)
         or not all(v is None or 0 < v <= 1 for v in limits.values())
+        or decode_mode not in ("single_label", "multi_label")
     ):
         raise ValueError("run settings")
+    multi_label = decode_mode == "multi_label"
     active = [v for v in limits.values() if v is not None]
     floor = min(active) if active else 1.0
 
@@ -107,12 +112,16 @@ def finetuned(data, info):
     def decode(outputs, scales, shape):
         if len(outputs) != 1:
             raise ValueError("model output")
-        rows = yolox_rows(outputs[0], scales, shape, size, names, floor)
+        rows = yolox_rows(
+            outputs[0], scales, shape, size, names, floor, multi_label=multi_label
+        )
         return [
             r for r in rows if limits[r[0]] is not None and r[1] >= limits[r[0]]
         ]
 
-    return Predictor(net_from_bytes(data), prepare, decode, names, size)
+    return Predictor(
+        net_from_bytes(data), prepare, decode, names, size, multi_label=multi_label
+    )
 
 
 def read_run(run):
@@ -190,7 +199,15 @@ def record(predictor):
 
 def top(pred, scales, shape, predictor):
     names = list(predictor.classes)
-    rows = yolox_rows(pred, scales, shape, predictor.size, names, FIXTURE_FLOOR)
+    rows = yolox_rows(
+        pred,
+        scales,
+        shape,
+        predictor.size,
+        names,
+        FIXTURE_FLOOR,
+        multi_label=getattr(predictor, "multi_label", False),
+    )
     rows.sort(key=lambda r: -r[1])
     return [[c, round(s, 6), b] for c, s, b in rows[:FIXTURE_TOP]]
 
