@@ -644,7 +644,11 @@ DOOR_STRIP_CELLS = 2  # rooms this many unsegmented cells apart (and no wall) st
 DOOR_PERP_CELLS = 2.5  # room outline edges this close to a doorway line are left out of the wall stroke there
 EXTERIOR_REACH = 3  # wall cells further than this from every room are drawn as walls of their own
 EXTERIOR_MIN_CELLS = 4
-WALL_STROKE_CELLS = 3.0  # 150 mm: two outlines either side of a wall up to 3 cells thick meet in the middle
+WALL_STROKE_CELLS = 1.8  # 90 mm, about an interior wall
+WALL_BAND_CELLS = 3.0  # 150 mm light band under the stroke: fills the gap between two rooms' outlines at a wall
+DIM_MIN_ROOM_MM = 2000  # rooms narrower or shallower than this get no dimension lines (the label carries W x D)
+DIM_OFFSET_MM = 200  # dimension lines run this far inside the room's top and left edges
+CHAR_W = 0.62  # estimated text width per character, in font sizes
 CALIBRATION_RANGE = (0.9, 1.1)
 
 Pt = tuple[float, float]
@@ -1557,22 +1561,102 @@ def _text_limits(plan: Plan) -> tuple[float, float]:
     return smallest * f, max(smallest, 260.0) * f
 
 
+def label_variants(r: dict[str, Any]) -> list[list[str]]:
+    """A room's label, from fullest to shortest: every variant keeps the name and, but for the last, W x D."""
+    full = room_label_lines(r)
+    return [full, full[:2], [full[0], f"{r['width_mm'] / 1000:.2f} × {r['depth_mm'] / 1000:.2f} m"], full[:1]]
+
+
+def _label_sizes(lines: list[str], size: float, floor: float = 0.0) -> list[float]:
+    """Name size, then the smaller detail lines (never under `floor`, the readable minimum for details)."""
+    return [size] + [max(size * 0.72, floor)] * (len(lines) - 1)
+
+
+def _label_extent(lines: list[str], size: float, floor: float = 0.0) -> tuple[float, float]:
+    """Estimated width and height of a label block."""
+    sizes = _label_sizes(lines, size, floor)
+    return max(len(t) * CHAR_W * sz for t, sz in zip(lines, sizes)), sum(sz * 1.3 for sz in sizes)
+
+
 def fit_label(r: dict[str, Any], rw: float, rd: float, plan: Plan) -> tuple[list[str], float]:
-    """A room's label lines and name size: in proportion to the room, shrunk to fit its width and depth, never
-    under the readable minimum (a room too narrow even then drops the feet-and-inches line)."""
+    """A room's label lines and name size: in proportion to the room and shrunk to fit inside it, but never under
+    the readable minimum; a room too small for the full label at that size gets a shorter one."""
     lo, hi = _text_limits(plan)
-    lines = room_label_lines(r)
-    size = max(lo, min(hi, math.sqrt(max(rw * rd, 0.0)) * 0.065))
+    target = max(lo, min(hi, math.sqrt(max(rw * rd, 0.0)) * 0.065))
+    variants = label_variants(r)
+    for lines in variants:
+        w1, h1 = _label_extent(lines, 1.0)
+        size = min(target, 0.9 * rw / w1, 0.85 * rd / h1)
+        if size >= lo:
+            w, h = _label_extent(lines, size, lo * 0.8)
+            if w <= 0.9 * rw and h <= 0.85 * rd:
+                return lines, size
+    return variants[-1], lo
 
-    def fits(ls: list[str]) -> float:
-        longest = max(len(ls[0]) * 1.1, *(len(t) * 0.75 for t in ls[1:]))
-        return min(size, 0.85 * rw / (0.56 * max(longest, 1)), rd / (1.6 + 1.3 * len(ls)))
 
-    best = fits(lines)
-    if best < lo:
-        lines = lines[:2]
-        best = fits(lines)
-    return lines, max(lo, best)
+Box = tuple[float, float, float, float]  # x0, y0, x1, y1 in plan millimetres (y up)
+
+
+def _overlap(a: Box, b: Box) -> bool:
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def _seg_box(a: Pt, b: Pt, pad: float) -> Box:
+    return min(a[0], b[0]) - pad, min(a[1], b[1]) - pad, max(a[0], b[0]) + pad, max(a[1], b[1]) + pad
+
+
+def _room_dims(r: dict[str, Any], box: Box, dsize: float, f: float) -> dict[str, Any]:
+    """Width line just inside the top edge and depth line just inside the left edge, with their texts and the
+    boxes those take up."""
+    ru0, rv0, ru1, rv1 = box
+    off = DIM_OFFSET_MM * f
+    y, x = rv1 - off, ru0 + off
+    tick = dsize * 0.5
+    segs = [((ru0, y), (ru1, y)), ((ru0, y - tick), (ru0, y + tick)), ((ru1, y - tick), (ru1, y + tick)),
+            ((x, rv0), (x, rv1)), ((x - tick, rv0), (x + tick, rv0)), ((x - tick, rv1), (x + tick, rv1))]
+    wt, dt = _dim_text(r["width_mm"]), _dim_text(r["depth_mm"])
+    wpos, dpos = ((ru0 + ru1) / 2, y - dsize * 0.8), (x + dsize * 0.8, (rv0 + rv1) / 2)
+    ww, dw = len(wt) * CHAR_W * dsize, len(dt) * CHAR_W * dsize
+    texts = [(wpos, wt, "dim-width", 0.0, (wpos[0] - ww / 2, wpos[1] - dsize / 2, wpos[0] + ww / 2, wpos[1] + dsize / 2)),
+             (dpos, dt, "dim-depth", -90.0, (dpos[0] - dsize / 2, dpos[1] - dw / 2, dpos[0] + dsize / 2, dpos[1] + dw / 2))]
+    return {"segs": segs, "texts": texts, "x": x, "y": y,
+            "boxes": [_seg_box(a, b, dsize * 0.1) for a, b in segs] + [t[4] for t in texts]}
+
+
+def _label_spot(poly: list[Pt], area: Box, near: Pt, lw: float, lh: float, avoid: list[Box]) -> Pt | None:
+    """The point nearest `near` where a lw x lh label lies wholly inside the room polygon and the area, clear of
+    the `avoid` boxes; None if there is none."""
+    x0, y0, x1, y1 = area[0] + lw / 2, area[1] + lh / 2, area[2] - lw / 2, area[3] - lh / 2
+    if x1 < x0 or y1 < y0:
+        return None
+    step = max(min(lw, lh) / 3, 1.0)
+    nx, ny = min(int((x1 - x0) / step) + 1, 60), min(int((y1 - y0) / step) + 1, 60)
+    cands = [(min(max(near[0], x0), x1), min(max(near[1], y0), y1))]
+    cands += [(x0 + (x1 - x0) * i / max(nx - 1, 1), y0 + (y1 - y0) * j / max(ny - 1, 1))
+              for i in range(nx) for j in range(ny)]
+    cands.sort(key=lambda c: (c[0] - near[0]) ** 2 + (c[1] - near[1]) ** 2)
+    for cx, cy in cands:
+        box = (cx - lw / 2, cy - lh / 2, cx + lw / 2, cy + lh / 2)
+        corners = [(box[0], box[1]), (box[2], box[1]), (box[0], box[3]), (box[2], box[3]), (cx, cy)]
+        if all(_inside(c, poly) for c in corners) and not any(_overlap(box, b) for b in avoid) and not any(
+                _seg_crosses_box(poly[k - 1], poly[k], box) for k in range(len(poly))):
+            return cx, cy
+    return None
+
+
+def _seg_crosses_box(a: Pt, b: Pt, box: Box) -> bool:
+    """Liang-Barsky: does segment a-b pass through the inside of the box?"""
+    t0, t1 = 0.0, 1.0
+    for d, lo_, hi_, v in ((b[0] - a[0], box[0], box[2], a[0]), (b[1] - a[1], box[1], box[3], a[1])):
+        if abs(d) < 1e-12:
+            if not lo_ < v < hi_:
+                return False
+            continue
+        p0, p1 = (lo_ - v) / d, (hi_ - v) / d
+        t0, t1 = max(t0, min(p0, p1)), min(t1, max(p0, p1))
+        if t0 >= t1:
+            return False
+    return True
 
 
 def render_svg(plan: Plan, result: dict[str, Any]) -> str:
@@ -1599,8 +1683,13 @@ def render_svg(plan: Plan, result: dict[str, Any]) -> str:
         'stroke-opacity="0.45"/></pattern>',
         "</defs>",
         f'<rect x="{vb[0]:.1f}" y="{vb[1]:.1f}" width="{vb[2]:.1f}" height="{vb[3]:.1f}" fill="#ffffff"/>',
-        '<g id="rooms" stroke="none">',
     ]
+    band = WALL_BAND_CELLS * RESOLUTION_MM * f
+    out.append(f'<g id="wall-band" fill="none" stroke="#b9b9be" stroke-width="{band:.0f}" stroke-linecap="square">')
+    if plan.walls:
+        out.append(f'<path d="{_path(plan.walls, False)}"/>')
+    out.append("</g>")
+    out.append('<g id="rooms" stroke="none">')
     for key, p in plan.rooms.items():
         seg = int(key)
         tint = _hex(ROOM_TINTS[(seg - 1) % len(ROOM_TINTS)])
@@ -1632,72 +1721,109 @@ def render_svg(plan: Plan, result: dict[str, Any]) -> str:
                    f'd="{_path([d["plan_ends_mm"]], False)}"/>')
     out.append("</g>")
 
-    dims, labels = ['<g id="dimensions">'], ['<g id="labels">']
+    # Labels first: each room's label, then its dimension lines only where they fit clear of every label.
+    placed: list[dict[str, Any]] = []
+    taken: list[Box] = []
     for key, p in plan.rooms.items():
         r = rooms.get(key)
         if not r or len(p["polygon"]) < 3:
             continue
-        ru0 = min(q[0] for q in p["polygon"])
-        ru1 = max(q[0] for q in p["polygon"])
-        rv0 = min(q[1] for q in p["polygon"])
-        rv1 = max(q[1] for q in p["polygon"])
+        box = (min(q[0] for q in p["polygon"]), min(q[1] for q in p["polygon"]),
+               max(q[0] for q in p["polygon"]), max(q[1] for q in p["polygon"]))
+        ru0, rv0, ru1, rv1 = box
         rw, rd = ru1 - ru0, rv1 - rv0
         lines, size = fit_label(r, rw, rd, plan)
-        dsize = max(lo * 0.8, min(size * 0.62, rw / 9, rd / 9))
-        tick = dsize * 0.5
-        sw = max(8.0, dsize * 0.1)
-        inset = wall_w / 2 + dsize * 1.6
-        # Width along the top wall, depth along the left wall, both just inside the room.
-        y = rv1 - inset
-        x = ru0 + inset
-        dims.append(f'<g class="dimension" data-room="{key}" stroke="{SVG_DIM}" stroke-width="{sw:.0f}" '
-                    f'fill="none">')
-        dims.append(f'<path d="M{ru0:.1f},{-y:.1f} L{ru1:.1f},{-y:.1f} M{ru0:.1f},{-y - tick:.1f} '
-                    f'L{ru0:.1f},{-y + tick:.1f} M{ru1:.1f},{-y - tick:.1f} L{ru1:.1f},{-y + tick:.1f}"/>')
-        dims.append(f'<path d="M{x:.1f},{-rv0:.1f} L{x:.1f},{-rv1:.1f} M{x - tick:.1f},{-rv0:.1f} '
-                    f'L{x + tick:.1f},{-rv0:.1f} M{x - tick:.1f},{-rv1:.1f} L{x + tick:.1f},{-rv1:.1f}"/>')
-        dims.append("</g>")
-        dims.append(_text((ru0 + ru1) / 2, y - dsize * 0.75, _dim_text(r["width_mm"]), dsize, fill=SVG_DIM,
-                          cls="dim-width"))
-        dims.append(_text(x + dsize * 0.75, (rv0 + rv1) / 2, _dim_text(r["depth_mm"]), dsize, fill=SVG_DIM,
-                          rotate=-90, cls="dim-depth"))
+        lw, lh = _label_extent(lines, size, lo * 0.8)
         lx, ly = p["label"] or ((ru0 + ru1) / 2, (rv0 + rv1) / 2)
-        sizes = [size] + [size * 0.72] * (len(lines) - 1)
-        total = sum(s * 1.3 for s in sizes)
-        # Keep the label clear of the depth text on the left and the width text at the top when the room allows.
-        half = max(len(t) * 0.6 * sz for t, sz in zip(lines, sizes)) / 2
-        left_clear, right_wall = x + dsize * 1.4, ru1 - wall_w / 2
-        if lx - half < left_clear and left_clear + half <= right_wall:
-            lx = left_clear + half
-        top_clear, floor_wall = y - dsize * 1.4, rv0 + wall_w / 2
-        if ly + total / 2 > top_clear and top_clear - total >= floor_wall:
-            ly = top_clear - total / 2
-        cy = ly + total / 2
-        labels.append(f'<g class="label" data-room="{key}" stroke="#ffffff" stroke-width="{size * 0.12:.0f}" '
-                      'paint-order="stroke" stroke-linejoin="round">')
-        for text, s in zip(lines, sizes):
-            cy -= s * 0.65
-            labels.append(_text(lx, cy, text, s, weight="600" if s == size else "normal"))
-            cy -= s * 0.65
-        labels.append("</g>")
+        dims = None
+        if min(rw, rd) >= DIM_MIN_ROOM_MM * f:
+            dsize = max(lo * 0.8, min(size * 0.62, rw / 9, rd / 9))
+            dims = _room_dims(r, box, dsize, f)
+            dims["size"] = dsize
+            # The label goes in the part of the room the dimension lines leave free, wholly inside the room.
+            spot = _label_spot(p["polygon"], (dims["x"] + dsize * 1.5, rv0 + wall_w, ru1 - wall_w,
+                                              dims["y"] - dsize * 1.5), (lx, ly), lw, lh, dims["boxes"])
+            if spot:
+                lx, ly = spot
+            else:
+                dims = None
+        if dims is None:
+            spot = _label_spot(p["polygon"], (ru0 + wall_w, rv0 + wall_w, ru1 - wall_w, rv1 - wall_w), (lx, ly),
+                               lw, lh, [])
+            if spot:
+                lx, ly = spot
+        lbox = (lx - lw / 2, ly - lh / 2, lx + lw / 2, ly + lh / 2)
+        taken.append(lbox)
+        placed.append({"key": key, "lines": lines, "size": size, "at": (lx, ly), "lh": lh, "dims": dims,
+                       "box": lbox})
+    floor_texts = []
     for key, fl in plan.floors.items():
         lx, ly = fl["label"]
         size = lo * 0.9
-        labels.append(f'<g class="floor-label" data-floor="{key}" fill-opacity="0.75">')
-        labels.append(_text(lx, ly + size * 0.7, "unassigned floor", size, fill="#6e6e74"))
-        labels.append(_text(lx, ly - size * 0.7, f"{fl['area_m2']:.1f} m² · {fl['area_ft2']:.0f} ft²", size * 0.85,
-                            fill="#6e6e74"))
-        labels.append("</g>")
-    out += dims + ["</g>"] + labels + ["</g>"]
+        items = [((lx, ly + size * 0.7), "unassigned floor", size),
+                 ((lx, ly - size * 0.7), f"{fl['area_m2']:.1f} m² · {fl['area_ft2']:.0f} ft²", size * 0.85)]
+        boxes = [(x - len(t) * CHAR_W * sz / 2, y - sz / 2, x + len(t) * CHAR_W * sz / 2, y + sz / 2)
+                 for (x, y), t, sz in items]
+        if any(_overlap(b, t) for b in boxes for t in taken):
+            continue  # a room label already sits there
+        taken += boxes
+        floor_texts.append((key, items))
+    # Dimension texts must clear every label (a label can spill into a neighbour) and every other dimension text.
+    for item in placed:
+        dims = item["dims"]
+        if dims is None:
+            continue
+        others = [b for b in taken if b is not item["box"]]  # its own label was cleared when it was placed
+        if any(_overlap(b, o) for b in dims["boxes"] for o in others):
+            item["dims"] = None
+            continue
+        taken += [t[4] for t in dims["texts"]]
+
+    dim_out, label_out = ['<g id="dimensions">'], ['<g id="labels">']
+    for item in placed:
+        key, dims = item["key"], item["dims"]
+        if dims:
+            dsize = dims["size"]
+            d = " ".join(f"M{a[0]:.1f},{-a[1]:.1f} L{b[0]:.1f},{-b[1]:.1f}" for a, b in dims["segs"])
+            dim_out.append(f'<path class="dimension" data-room="{key}" d="{d}" stroke="{SVG_DIM}" '
+                           f'stroke-width="{max(8.0, dsize * 0.1):.0f}" fill="none"/>')
+            for (x, y), text, cls, rot, _ in dims["texts"]:
+                dim_out.append(_text(x, y, text, dsize, fill=SVG_DIM, rotate=rot, cls=cls))
+        lx, ly = item["at"]
+        size = item["size"]
+        label_out.append(f'<g class="label" data-room="{key}" stroke="#ffffff" stroke-width="{size * 0.12:.0f}" '
+                         'paint-order="stroke" stroke-linejoin="round">')
+        cy = ly + item["lh"] / 2
+        for text, sz in zip(item["lines"], _label_sizes(item["lines"], size, lo * 0.8)):
+            cy -= sz * 0.65
+            label_out.append(_text(lx, cy, text, sz, weight="600" if sz == size else "normal"))
+            cy -= sz * 0.65
+        label_out.append("</g>")
+    for key, items in floor_texts:
+        label_out.append(f'<g class="floor-label" data-floor="{key}" fill-opacity="0.75">')
+        label_out += [_text(x, y, t, sz, fill="#6e6e74") for (x, y), t, sz in items]
+        label_out.append("</g>")
+    out += dim_out + ["</g>"] + label_out + ["</g>"]
 
     if plan.dock:
         dx, dy = plan.dock
         rad = 130 * f
+        fs = rad * 1.2
+        tw = 4 * CHAR_W * fs
+        spots = [(dx + rad * 1.5, dy, "start"), (dx - rad * 1.5, dy, "end"),
+                 (dx, dy + rad * 1.2 + fs / 2, "middle"), (dx, dy - rad * 1.2 - fs / 2, "middle")]
+
+        def spot_box(spot: tuple[float, float, str]) -> Box:
+            x, y, anchor = spot
+            x0 = x if anchor == "start" else x - tw if anchor == "end" else x - tw / 2
+            return x0, y - fs / 2, x0 + tw, y + fs / 2
+
+        tx, ty, anchor = next((sp for sp in spots if not any(_overlap(spot_box(sp), b) for b in taken)), spots[0])
         out.append(f'<g id="dock"><circle cx="{dx:.1f}" cy="{-dy:.1f}" r="{rad:.0f}" fill="{_hex(DOCK_RGB)}" '
                    f'stroke="#ffffff" stroke-width="{rad * 0.25:.0f}"/>'
-                   f'<text x="{dx + rad * 1.5:.1f}" y="{-dy:.1f}" font-size="{rad * 1.2:.0f}" fill="{_hex(DOCK_RGB)}" '
-                   f'dominant-baseline="central" stroke="#ffffff" stroke-width="{rad * 0.2:.0f}" '
-                   f'paint-order="stroke">dock</text></g>')
+                   f'<text x="{tx:.1f}" y="{-ty:.1f}" font-size="{fs:.0f}" fill="{_hex(DOCK_RGB)}" '
+                   f'text-anchor="{anchor}" dominant-baseline="central" stroke="#ffffff" '
+                   f'stroke-width="{rad * 0.2:.0f}" paint-order="stroke">dock</text></g>')
 
     bx, by = u0, -(v0 - margin * 0.6)
     out.append(f'<g id="scale-bar" data-length-mm="1000">'

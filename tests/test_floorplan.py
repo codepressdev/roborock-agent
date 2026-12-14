@@ -482,6 +482,72 @@ def edge_lengths_and_angles(poly):
 HALL = -1  # walled(): unsegmented floor
 
 
+def svg_text_boxes(root: ET.Element) -> list[tuple[str, tuple[float, float, float, float]]]:
+    """(text, box) for every <text>, in SVG coordinates, estimating width as font-size x characters x 0.6."""
+    out = []
+    for el in root.iter(f"{SVG_NS}text"):
+        text = "".join(el.itertext())
+        fs = float(el.get("font-size"))
+        x, y = float(el.get("x")), float(el.get("y"))
+        w, h = len(text) * 0.6 * fs, fs
+        anchor = el.get("text-anchor", "start")
+        x0 = {"start": 0.0, "middle": -w / 2, "end": -w}[anchor]
+        y0 = -h / 2 if el.get("dominant-baseline") == "central" else -0.8 * h
+        corners = [(x0, y0), (x0 + w, y0), (x0, y0 + h), (x0 + w, y0 + h)]
+        rot = el.get("transform")
+        if rot:
+            ang = math.radians(float(rot.split("(")[1].split()[0]))
+            c, s = math.cos(ang), math.sin(ang)
+            corners = [(cx * c - cy * s, cx * s + cy * c) for cx, cy in corners]
+        xs, ys = [x + cx for cx, _ in corners], [y + cy for _, cy in corners]
+        out.append((text, (min(xs), min(ys), max(xs), max(ys))))
+    return out
+
+
+def boxes_overlap(a, b) -> bool:
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def segment_hits_box(p, q, box) -> bool:
+    """Liang-Barsky: does segment p-q pass through the box?"""
+    t0, t1 = 0.0, 1.0
+    dx, dy = q[0] - p[0], q[1] - p[1]
+    for d, lo, hi, v in ((dx, box[0], box[2], p[0]), (dy, box[1], box[3], p[1])):
+        if abs(d) < 1e-12:
+            if not lo < v < hi:
+                return False
+            continue
+        a, b = (lo - v) / d, (hi - v) / d
+        t0, t1 = max(t0, min(a, b)), min(t1, max(a, b))
+        if t0 >= t1:
+            return False
+    return True
+
+
+def assert_no_text_clashes(case: unittest.TestCase, svg: bytes) -> ET.Element:
+    """No two texts overlap, and no dimension line passes through a room label."""
+    root = ET.fromstring(svg)
+    texts = svg_text_boxes(root)
+    for i in range(len(texts)):
+        for j in range(i + 1, len(texts)):
+            case.assertFalse(boxes_overlap(texts[i][1], texts[j][1]), (texts[i], texts[j]))
+    label_boxes = []
+    for g in root.iter(f"{SVG_NS}g"):
+        if g.get("class") == "label":
+            bs = [b for _, b in svg_text_boxes(g)]
+            label_boxes.append((g.get("data-room"), (min(b[0] for b in bs), min(b[1] for b in bs),
+                                                     max(b[2] for b in bs), max(b[3] for b in bs))))
+    for el in root.iter(f"{SVG_NS}path"):
+        if el.get("class") != "dimension":
+            continue
+        for part in el.get("d").split("M")[1:]:
+            pts = [tuple(float(v) for v in p_.split(",")) for p_ in part.replace("L", " ").split()]
+            for a, b in zip(pts, pts[1:]):
+                for room, box in label_boxes:
+                    case.assertFalse(segment_hits_box(a, b, box), (el.get("data-room"), a, b, room, box))
+    return root
+
+
 def walled(width: int, height: int, inside, wall: int = 2) -> bytearray:
     """Cells from inside(gx, gy) -> room id (0 = none, HALL = unsegmented floor); every other cell within `wall`
     cells of a room or of unsegmented floor is wall."""
@@ -579,7 +645,7 @@ class VectorPlan(unittest.TestCase):
         floorplan.export(blob, out)
         saved = json.loads((out / "rooms.json").read_text())
         self.assertLessEqual(abs(saved["plan"]["rotation_deg"] + 17), 2, saved["plan"])
-        root = ET.fromstring((out / "floorplan.svg").read_bytes())
+        root = assert_no_text_clashes(self, (out / "floorplan.svg").read_bytes())
         polys = svg_polygons(root)
         self.assertEqual(sorted(polys), ["1", "2", "3"])
         for seg, poly in polys.items():
@@ -732,7 +798,7 @@ class Doorways(unittest.TestCase):
         self.assertTrue(all(d["rooms"][1] == "floor-1" for d in doors), doors)
         for d in doors:
             self.assertLessEqual(abs(d["width_mm"] - 900), 100, d)
-        root = ET.fromstring((out / "floorplan.svg").read_bytes())
+        root = assert_no_text_clashes(self, (out / "floorplan.svg").read_bytes())
         self.assertEqual(len([e for e in root.iter(f"{SVG_NS}polygon") if e.get("class") == "floor"]), 1)
         self.assertEqual(len(svg_polygons(root)), 3)
         walls = svg_wall_segments(root)
@@ -759,7 +825,7 @@ class VectorFiles(unittest.TestCase):
         out = self.tmp / "plan"
         summary = floorplan.export(three_room_blob(), out, {"2": "Kitchen & Diner"})
         self.assertEqual(sorted(summary["files"]), ALL_FILES)
-        root = ET.fromstring((out / "floorplan.svg").read_bytes())  # well-formed, names escaped
+        root = assert_no_text_clashes(self, (out / "floorplan.svg").read_bytes())  # well-formed, names escaped
         self.assertEqual(root.tag, f"{SVG_NS}svg")
         vb = [float(v) for v in root.get("viewBox").split()]
         self.assertGreater(vb[2], 7100)  # millimetres: the house is 7.1 m wide
@@ -814,6 +880,24 @@ class VectorFiles(unittest.TestCase):
         self.assertEqual(saved["plan"]["rotation_deg"], 0.0)
         self.assertEqual(len(saved["rooms"]["1"]["plan_polygon_mm"]), 4)
 
+    def test_no_text_overlaps_and_no_dimension_line_through_a_label(self):
+        # A 16 m long house: two 8 x 4 m rooms and a 1.5 x 1.2 m cupboard, plus the dock. Before the fix, the
+        # cupboard's width and depth texts were drawn on top of each other.
+        w, h = 330, 120
+        rooms = [(1, 4, 4, 164, 84), (2, 166, 4, 326, 84), (3, 4, 86, 34, 110)]
+        out = self.tmp / "small"
+        floorplan.export(build_blob(paint(w, h, rooms), w, h, charger=((100 + 20) * 50, (120 + 20) * 50)), out,
+                         {"1": "Living room", "2": "Kitchen", "3": "Linen cupboard"})
+        root = assert_no_text_clashes(self, (out / "floorplan.svg").read_bytes())
+        dimmed = {el.get("data-room") for el in root.iter(f"{SVG_NS}path") if el.get("class") == "dimension"}
+        self.assertEqual(dimmed, {"1", "2"})  # the small room relies on its label for W x D
+        small = next(g for g in root.iter(f"{SVG_NS}g") if g.get("class") == "label" and g.get("data-room") == "3")
+        self.assertIn("1.50 × 1.20 m", " ".join("".join(t.itertext()) for t in small.iter(f"{SVG_NS}text")))
+        walls = next(g for g in root.iter(f"{SVG_NS}g") if g.get("id") == "walls")
+        self.assertLessEqual(float(walls.get("stroke-width")), 100)  # about an interior wall
+        self.assertGreaterEqual(float(walls.get("stroke-width")), 80)
+
+
     def test_labels_scale_with_the_room_and_stay_readable_at_house_scale(self):
         # A 16 x 8 m house: one big room, a medium one and a 1.5 x 2.0 m bathroom.
         w, h = 340, 180
@@ -821,7 +905,7 @@ class VectorFiles(unittest.TestCase):
                        2 if 232 <= gx < 330 and 52 <= gy < 170 else 3 if 232 <= gx < 262 and 10 <= gy < 50 else 0)
         out = self.tmp / "big"
         floorplan.export(build_blob(cells, w, h), out)
-        root = ET.fromstring((out / "floorplan.svg").read_bytes())
+        root = assert_no_text_clashes(self, (out / "floorplan.svg").read_bytes())
         sizes = {}
         for g in root.iter(f"{SVG_NS}g"):
             if g.get("class") == "label":
