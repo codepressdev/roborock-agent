@@ -207,6 +207,58 @@ def calibrate_cmd(
         sys.exit(1)
 
 
+def _offline_names(raw_path: pathlib.Path) -> dict[str, dict[str, Any]]:
+    """Room names for --from-raw: a rooms.json saved next to the blob, else the local nicknames."""
+    sibling = raw_path.parent / "rooms.json"
+    try:
+        saved = json.loads(sibling.read_text()).get("rooms", {})
+        names = {str(k): {"app_name": v.get("name"), "aliases": v.get("aliases", [])}
+                 for k, v in saved.items() if isinstance(v, dict)}
+        if names:
+            return names
+    except (OSError, ValueError, AttributeError):
+        pass
+    names: dict[str, dict[str, Any]] = {}
+    try:
+        aliases = json.loads(config.NAMES_FILE.read_text()).get("aliases", {})
+        for nickname, seg in aliases.items():
+            names.setdefault(str(seg), {"app_name": None, "aliases": []})["aliases"].append(nickname)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return names
+
+
+def floorplan_cmd(out: str | None, from_raw: str | None, px_per_cell: int) -> None:
+    """Measured floor plan from the raw map grid. --from-raw runs here only: no helper, no sign-in."""
+    from . import floorplan
+
+    def fail(message: str) -> None:
+        print(json.dumps({"error": message}, indent=1))
+        sys.exit(1)
+
+    if not 1 <= px_per_cell <= 32:
+        fail("--px-per-cell must be between 1 and 32.")
+    if from_raw:
+        path = pathlib.Path(from_raw).expanduser()
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            fail(f"Cannot read raw map: {exc.strerror or exc}")
+        names = _offline_names(path)
+    else:
+        result = call("floorplan", quiet=True)
+        try:
+            raw = base64.b64decode(result["raw_b64"], validate=True)
+        except (KeyError, TypeError, ValueError):
+            fail("The helper returned no usable raw map.")
+        names = result.get("rooms") or {}
+    try:
+        summary = floorplan.export(raw, out, names, px_per_cell)
+    except ValueError as exc:
+        fail(f"ValueError: {exc}")
+    print(json.dumps(summary, indent=1, ensure_ascii=False))
+
+
 # ---- argument parsing -------------------------------------------------------------
 def main() -> None:
     _main()
@@ -227,6 +279,10 @@ def _main() -> None:
 
     sub.add_parser("status", help="state, battery, cleaning mode, position and room")
     sub.add_parser("rooms", help="room numbers, app names and nicknames")
+    s = sub.add_parser("floorplan", help="measured floor plan from the raw 50 mm map: rooms.json, floorplan.png, map.raw.gz")
+    s.add_argument("--out", metavar="DIR", help="new output folder (default ~/.roborock-agent/floorplans/<time>)")
+    s.add_argument("--from-raw", metavar="FILE", help="rebuild offline from a saved map.raw.gz (no robot, no sign-in)")
+    s.add_argument("--px-per-cell", type=int, default=8, metavar="N", help="picture pixels per 50 mm cell (1..32)")
     s = sub.add_parser("map", help="map picture with a mm grid (saved to a file) plus positions and rooms")
     s.add_argument("--room", help="crop to one room")
     s.add_argument("--zone", nargs=4, type=float, metavar=("X0", "Y0", "X1", "Y1"), help="draw a zone")
@@ -324,6 +380,8 @@ def _main() -> None:
         return cloud_setup(a.url, a.token_stdin)
     if a.cmd == "calibrate":
         return calibrate_cmd(a.points, a.width, a.height, a.verify, a.reset)
+    if a.cmd == "floorplan":
+        return floorplan_cmd(a.out, a.from_raw, a.px_per_cell)
     if a.cmd == "serve":
         from . import cloud
         return cloud.serve()

@@ -48,6 +48,7 @@ Your sign-in, camera pattern, nicknames and pictures live in `~/.roborock-agent`
 
 ```
 status | rooms | map [--room NAME] [--zone X0 Y0 X1 Y1] | look | camera-off | watch [--no-open]
+floorplan [--out DIR] [--from-raw FILE] [--px-per-cell N]
 spot-inspect [--photo FILE] | spot-scan [--headings N] [--photo FILE]
 project-box LEFT TOP RIGHT BOTTOM [--margin-mm MM] [--from ID] [--heading N]
 calibrate [--points U,V=FWD,LEFT ...] [--width W] [--height H] [--verify] [--reset]
@@ -66,6 +67,21 @@ Legacy `move` is capped at 0.3 m/s, 90°/s and 3 seconds. Visual `steer` rejects
 You can run `stop` from another terminal during `move` or `steer`. Once the helper receives it, it interrupts the startup or burst wait, cancels pending manual moves and requests an end to manual driving. Outside manual mode, `stop` pauses the robot. Treat an interruption as possible motion even when the command reports an error.
 
 A write already in progress can delay `stop`. A connection failure or cloud rate limit can leave the stop unconfirmed. The helper reports the error and does not retry the write. After an unconfirmed manual command, the helper blocks further moves until a successful `stop`. Check the robot before driving again. A successful reply confirms the command only. There is no guaranteed physical stopping time or distance.
+
+## Floor plan
+
+`roborock-agent floorplan` turns the robot's raw 50 mm LiDAR map (the grid itself, not the rendered map picture) into a measured floor plan. It only reads the map: it sends no cleaning or driving command and leaves the camera alone. It writes a new private folder (mode 0700, files 0600), by default `~/.roborock-agent/floorplans/<YYYYmmdd-HHMMSS>/`:
+
+- `rooms.json`: for each room, its app name and nicknames, area in m² and ft², width × depth along the house's own walls, perimeter, bounding box in map millimetres and neighbouring rooms, plus house totals and the house's dominant wall angle.
+- `floorplan.png`: a true-scale picture (`--px-per-cell` pixels per 50 mm cell, default 8) with walls, tinted rooms, lightly hatched carpet, room labels in metres and feet-inches, a 1 m scale bar and the dock.
+- `map.raw.gz`: the raw map, so you can rebuild later with `floorplan --from-raw FILE`. That runs entirely on this machine, with no helper and no sign-in, and reuses the room names saved in a `rooms.json` next to the file.
+
+The command prints JSON with the file paths, house totals and a summary of each room. Accuracy limits:
+
+- Each edge is accurate to about one map cell, ±50 mm.
+- A sofa, bed or cabinet standing against a wall hides that wall from the LiDAR, so the room can measure small. Widths and depths use trimmed extents (2nd to 98th percentile along each axis) so a few stray cells do not inflate them.
+- Rooms come from the robot's own room division in the Roborock app. With no rooms, only house totals are measured and `warnings` says so.
+- Check any size that matters with a tape measure or an iPhone RoomPlan scan.
 
 ## Closed-loop spot cleanup
 

@@ -723,6 +723,17 @@ class Robot:
         }
         return png, info
 
+    async def floorplan_source(self) -> tuple[bytes, dict[int, dict[str, Any]]]:
+        """The robot's current raw map blob and room names, for `floorplan`.
+
+        Read-only: one ordinary map read (the same as `map`), no control command and no camera change.
+        """
+        snap = await self._fresh_map()
+        raw = self.v1.map_content.raw_api_response
+        if not raw:
+            raise RuntimeError("The robot returned no raw map data.")
+        return bytes(raw), snap.rooms
+
     @staticmethod
     def _room_name(rooms: dict[int, dict[str, Any]], seg: int | None) -> str | None:
         if seg is None or seg not in rooms:

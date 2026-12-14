@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import gzip
 import json
 import logging
 import os
@@ -123,6 +124,11 @@ class Helper:
             path = out / "map.png"
             path.write_bytes(png)
             return {"image": str(path), **info}
+        if cmd == "floorplan":
+            # Only the raw blob and names: the CLI decodes and writes the files, so no path reaches the helper.
+            raw, rooms = await r.floorplan_source()
+            blob = raw if raw[:2] == b"\x1f\x8b" else gzip.compress(raw, mtime=0)
+            return {"raw_b64": base64.b64encode(blob).decode("ascii"), "rooms": {str(k): v for k, v in rooms.items()}}
         if cmd == "observe":
             if set(a) == {"end"} and a["end"] is True:
                 return r.end_observation()
