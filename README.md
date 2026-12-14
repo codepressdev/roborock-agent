@@ -48,7 +48,7 @@ Your sign-in, camera pattern, nicknames and pictures live in `~/.roborock-agent`
 
 ```
 status | rooms | map [--room NAME] [--zone X0 Y0 X1 Y1] | look | camera-off | watch [--no-open]
-floorplan [--out DIR] [--from-raw FILE] [--px-per-cell N]
+floorplan [--out DIR] [--from-raw FILE] [--px-per-cell N] [--calibrate "X0,Y0 X1,Y1=MM"] [--no-dxf]
 spot-inspect [--photo FILE] | spot-scan [--headings N] [--photo FILE]
 project-box LEFT TOP RIGHT BOTTOM [--margin-mm MM] [--from ID] [--heading N]
 calibrate [--points U,V=FWD,LEFT ...] [--width W] [--height H] [--verify] [--reset]
@@ -72,11 +72,24 @@ A write already in progress can delay `stop`. A connection failure or cloud rate
 
 `roborock-agent floorplan` turns the robot's raw 50 mm LiDAR map (the grid itself, not the rendered map picture) into a measured floor plan. It only reads the map: it sends no cleaning or driving command and leaves the camera alone. It writes a new private folder (mode 0700, files 0600), by default `~/.roborock-agent/floorplans/<YYYYmmdd-HHMMSS>/`:
 
-- `rooms.json`: for each room, its app name and nicknames, area in m² and ft², width × depth along the house's own walls, perimeter, bounding box in map millimetres and neighbouring rooms, plus house totals and the house's dominant wall angle.
+- `rooms.json`: for each room, its app name and nicknames, area in m² and ft², width × depth along the house's own walls, perimeter, bounding box in map millimetres, neighbouring rooms and its straightened outline (`plan_polygon_mm`, plus `plan_holes_mm` for islands over 0.25 m²). It also holds house totals, the house's dominant wall angle, the plan's rotation (`plan.rotation_deg`), the scale (`scale_factor` and `scale_source`), every doorway (`doorways`: the two rooms, width in mm and feet-inches, centre in map millimetres and in the plan) and the floor the robot left out of every room (`unassigned_floor`, for example a hallway).
+- `floorplan.svg`: a clean vector plan at true scale (1 unit = 1 mm), turned so the house's main walls run horizontally. It has straightened room outlines, wall strokes with gaps at doorways, room names with width × depth and area in metric and imperial, a width and a depth dimension line per room, unassigned floor in a neutral tint, a 1 m scale bar, the dock and carpet hatching. Label sizes follow each room's size and never drop below a size that stays readable with the whole house in view, so it works zoomed out and zoomed in.
+- `floorplan.dxf`: the same plan as an ASCII DXF R12 file in millimetres (`$INSUNITS` 4), for CAD or for lining up with an iPhone RoomPlan scan. It has layers `WALLS`, `ROOMS`, `DOORS` (a line across each doorway) and `TEXT`. Leave it out with `--no-dxf`.
 - `floorplan.png`: a true-scale picture (`--px-per-cell` pixels per 50 mm cell, default 8) with walls, tinted rooms, lightly hatched carpet, room labels in metres and feet-inches, a 1 m scale bar and the dock.
 - `map.raw.gz`: the raw map, so you can rebuild later with `floorplan --from-raw FILE`. That runs entirely on this machine, with no helper and no sign-in, and reuses the room names saved in a `rooms.json` next to the file.
 
-The command prints JSON with the file paths, house totals and a summary of each room. Accuracy limits:
+The command prints JSON with the file paths, house totals, scale factor, plan rotation, doorways and a summary of each room.
+
+How the plan is straightened:
+
+- Each room's outline is traced from its map cells and simplified (Douglas–Peucker, tolerance one cell).
+- An edge is snapped to the house's main axes only when it is within ±10° of them, so a diagonal wall stays diagonal. Short ±1-cell wiggles and rounded corners are smoothed out, but a step of two cells (100 mm) or more is kept when the wall runs straight on both sides of it.
+- Each wall is then refitted to every cell along it, and corners are where the walls meet.
+- A doorway is where two rooms, or a room and unassigned floor, touch with no wall cell between them (directly, or across at most two unassigned cells). Openings narrower than 300 mm are ignored as noise.
+
+`--calibrate "X0,Y0 X1,Y1=MM"` corrects the overall scale from one tape measurement. Give the two ends of a wall in map millimetres (as `map` and `rooms.json` show them) and its tape length, for example `--calibrate "5000,8200 8600,8200=3650"`. The command works out one factor (tape length ÷ map distance). It applies that factor to every exported length, area (by its square), plan polygon and DXF coordinate, and records it in `rooms.json`. Factors outside 0.9–1.1 are refused and nothing is written. Robot map coordinates (`bbox_mm`, `label_mm`, `dock_mm`, doorway `centre_mm`) are not scaled, so they still match the robot's own map.
+
+Accuracy limits:
 
 - Each edge is accurate to about one map cell, ±50 mm.
 - A sofa, bed or cabinet standing against a wall hides that wall from the LiDAR, so the room can measure small. Widths and depths use trimmed extents (2nd to 98th percentile along each axis) so a few stray cells do not inflate them.

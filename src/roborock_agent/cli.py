@@ -228,7 +228,8 @@ def _offline_names(raw_path: pathlib.Path) -> dict[str, dict[str, Any]]:
     return names
 
 
-def floorplan_cmd(out: str | None, from_raw: str | None, px_per_cell: int) -> None:
+def floorplan_cmd(out: str | None, from_raw: str | None, px_per_cell: int, calibrate: str | None = None,
+                  no_dxf: bool = False) -> None:
     """Measured floor plan from the raw map grid. --from-raw runs here only: no helper, no sign-in."""
     from . import floorplan
 
@@ -238,6 +239,12 @@ def floorplan_cmd(out: str | None, from_raw: str | None, px_per_cell: int) -> No
 
     if not 1 <= px_per_cell <= 32:
         fail("--px-per-cell must be between 1 and 32.")
+    cal = None
+    if calibrate is not None:  # checked before the robot is asked for anything
+        try:
+            cal = floorplan.parse_calibration(calibrate)
+        except ValueError as exc:
+            fail(str(exc))
     if from_raw:
         path = pathlib.Path(from_raw).expanduser()
         try:
@@ -253,7 +260,7 @@ def floorplan_cmd(out: str | None, from_raw: str | None, px_per_cell: int) -> No
             fail("The helper returned no usable raw map.")
         names = result.get("rooms") or {}
     try:
-        summary = floorplan.export(raw, out, names, px_per_cell)
+        summary = floorplan.export(raw, out, names, px_per_cell, calibrate=cal, dxf=not no_dxf)
     except ValueError as exc:
         fail(f"ValueError: {exc}")
     print(json.dumps(summary, indent=1, ensure_ascii=False))
@@ -279,10 +286,13 @@ def _main() -> None:
 
     sub.add_parser("status", help="state, battery, cleaning mode, position and room")
     sub.add_parser("rooms", help="room numbers, app names and nicknames")
-    s = sub.add_parser("floorplan", help="measured floor plan from the raw 50 mm map: rooms.json, floorplan.png, map.raw.gz")
+    s = sub.add_parser("floorplan", help="measured floor plan from the raw 50 mm map: rooms.json, floorplan.png/.svg/.dxf, map.raw.gz")
     s.add_argument("--out", metavar="DIR", help="new output folder (default ~/.roborock-agent/floorplans/<time>)")
     s.add_argument("--from-raw", metavar="FILE", help="rebuild offline from a saved map.raw.gz (no robot, no sign-in)")
     s.add_argument("--px-per-cell", type=int, default=8, metavar="N", help="picture pixels per 50 mm cell (1..32)")
+    s.add_argument("--calibrate", metavar="\"X0,Y0 X1,Y1=MM\"",
+                   help="one tape-measured wall: its two ends in map mm and its length; scales every size (0.9..1.1)")
+    s.add_argument("--no-dxf", action="store_true", help="do not write floorplan.dxf")
     s = sub.add_parser("map", help="map picture with a mm grid (saved to a file) plus positions and rooms")
     s.add_argument("--room", help="crop to one room")
     s.add_argument("--zone", nargs=4, type=float, metavar=("X0", "Y0", "X1", "Y1"), help="draw a zone")
@@ -381,7 +391,7 @@ def _main() -> None:
     if a.cmd == "calibrate":
         return calibrate_cmd(a.points, a.width, a.height, a.verify, a.reset)
     if a.cmd == "floorplan":
-        return floorplan_cmd(a.out, a.from_raw, a.px_per_cell)
+        return floorplan_cmd(a.out, a.from_raw, a.px_per_cell, a.calibrate, a.no_dxf)
     if a.cmd == "serve":
         from . import cloud
         return cloud.serve()
