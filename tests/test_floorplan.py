@@ -537,6 +537,26 @@ def assert_no_text_clashes(case: unittest.TestCase, svg: bytes) -> ET.Element:
             bs = [b for _, b in svg_text_boxes(g)]
             label_boxes.append((g.get("data-room"), (min(b[0] for b in bs), min(b[1] for b in bs),
                                                      max(b[2] for b in bs), max(b[3] for b in bs))))
+    # Room labels and dimension texts stay off every wall stroke, the outlines of holes included.
+    walls_g = next(g for g in root.iter(f"{SVG_NS}g") if g.get("id") == "walls")
+    half = float(walls_g.get("stroke-width")) / 2
+    strokes = []
+    for el in walls_g:
+        if el.tag == f"{SVG_NS}path":
+            for part in el.get("d").split("M")[1:]:
+                pts = [tuple(float(v) for v in p_.split(",")) for p_ in part.replace("L", " ").split()]
+                strokes += list(zip(pts, pts[1:]))
+        else:
+            pts = [tuple(float(v) for v in pair.split(",")) for pair in el.get("points").split()]
+            strokes += list(zip(pts, pts[1:] + pts[:1]))
+    room_texts = [b for g in root.iter(f"{SVG_NS}g") if g.get("class") == "label" for _, b in svg_text_boxes(g)]
+    dims_only = ET.Element("g")
+    dims_only.extend(e for e in root.iter(f"{SVG_NS}text") if (e.get("class") or "").startswith("dim-"))
+    room_texts += [b for _, b in svg_text_boxes(dims_only)]
+    for box in room_texts:
+        grown = (box[0] - half, box[1] - half, box[2] + half, box[3] + half)
+        for a, b in strokes:
+            case.assertFalse(segment_hits_box(a, b, grown), ("text on a wall", box, a, b))
     for el in root.iter(f"{SVG_NS}path"):
         if el.get("class") != "dimension":
             continue
@@ -896,6 +916,39 @@ class VectorFiles(unittest.TestCase):
         walls = next(g for g in root.iter(f"{SVG_NS}g") if g.get("id") == "walls")
         self.assertLessEqual(float(walls.get("stroke-width")), 100)  # about an interior wall
         self.assertGreaterEqual(float(walls.get("stroke-width")), 80)
+
+
+    def test_label_clears_a_large_hole_at_the_room_centre(self):
+        # A 6 x 5 m room with a 1.4 x 1.0 m island (a table block) right where the centre label would go.
+        w, h = 140, 120
+        hole = lambda gx, gy: 56 <= gx < 84 and 50 <= gy < 70
+
+        def inside(gx, gy):
+            return 1 if 10 <= gx < 130 and 10 <= gy < 110 and not hole(gx, gy) else 0
+
+        cells = walled(w, h, inside)
+        for gy in range(h):
+            for gx in range(w):
+                if hole(gx, gy):
+                    cells[gx + w * gy] = WALL
+        out = self.tmp / "hole"
+        floorplan.export(build_blob(cells, w, h), out, {"1": "Dining room"})
+        root = assert_no_text_clashes(self, (out / "floorplan.svg").read_bytes())
+        holes = [el for el in root.iter(f"{SVG_NS}polygon") if el.get("class") == "hole"]
+        self.assertEqual(len(holes), 1)
+        hpts = [tuple(float(v) for v in pair.split(",")) for pair in holes[0].get("points").split()]
+        hbox = (min(p[0] for p in hpts), min(p[1] for p in hpts), max(p[0] for p in hpts), max(p[1] for p in hpts))
+        label = next(g for g in root.iter(f"{SVG_NS}g") if g.get("class") == "label")
+        boxes = [b for _, b in svg_text_boxes(label)]
+        self.assertIn("Dining room", ["".join(t.itertext()) for t in label.iter(f"{SVG_NS}text")])
+        for b in boxes:
+            self.assertFalse(boxes_overlap(b, hbox), (b, hbox))
+        dxf = read_dxf((out / "floorplan.dxf").read_text())
+        name = next(e for e in dxf["entities"] if e["type"] == "TEXT" and e.get("text") == "Dining room")
+        x, y = float(dict(name["codes"])[10]), float(dict(name["codes"])[20])
+        svg_name = next(t for t in label.iter(f"{SVG_NS}text") if "".join(t.itertext()) == "Dining room")
+        self.assertAlmostEqual(x, float(svg_name.get("x")), delta=0.2)  # the DXF label sits where the SVG one does
+        self.assertAlmostEqual(y, -float(svg_name.get("y")), delta=0.2)
 
 
     def test_labels_scale_with_the_room_and_stay_readable_at_house_scale(self):
