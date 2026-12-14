@@ -1,8 +1,9 @@
 """A dimensioned floor plan from the robot's raw 50 mm SLAM grid (not the rendered map picture).
 
 decode() reads the raw map blob, measure() sizes every room along the house's own axes, render_png() draws a
-true-scale picture and export() writes everything into a private folder in one step (temp folder, then rename).
-Pure Python plus Pillow: no numpy.
+true-scale picture, vectorize() traces and straightens the room outlines and finds doorways, render_svg() and
+render_dxf() draw that plan, and export() writes everything into a private folder in one step (temp folder, then
+rename). Pure Python plus Pillow: no numpy, and the DXF is written by hand.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import math
 import os
 import pathlib
 import random
+import re
 import shutil
 import tempfile
 import time
@@ -21,6 +23,7 @@ import zlib
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
 
 from PIL import Image, ImageChops, ImageDraw
 
@@ -595,17 +598,1206 @@ def render_png(grid: Grid, rooms: dict[str, Any], px_per_cell: int = 8) -> bytes
         d.text((dx + rad + 4, dy - size / 2), "dock", fill=DOCK_RGB, font=small_font,
                stroke_width=2, stroke_fill=(255, 255, 255))
 
-    bar = 1000 // RESOLUTION_MM * ppc
+    factor = float(rooms.get("scale_factor", 1.0)) if isinstance(rooms, dict) else 1.0
+    bar = int(round(1000 / (RESOLUTION_MM * factor) * ppc))  # 1 m after any tape calibration
     bx, by = MARGIN_PX, canvas.height - FOOTER_PX + 8
     d.rectangle([bx, by, bx + bar, by + 5], fill=TEXT_RGB)
     for tick in (bx, bx + bar):
         d.line([(tick, by - 4), (tick, by + 9)], fill=TEXT_RGB, width=2)
     d.text((bx + bar + 8, by - 6), "1 m", fill=TEXT_RGB, font=small_font)
     note = f"1 cell = {RESOLUTION_MM} mm = {ppc} px · sizes ±{RESOLUTION_MM} mm"
+    if abs(factor - 1) > 1e-9:
+        note += f" · tape-calibrated ×{factor:.4f}"
     d.text((bx, by + 14), note, fill=(110, 110, 116), font=mapviz._font(11))
     buf = io.BytesIO()
     canvas.save(buf, format="PNG")
     return buf.getvalue()
+
+
+# ---- vector plan ------------------------------------------------------------------
+# Every room outline is traced from the cell grid, simplified (Douglas-Peucker), then straightened: an edge within
+# SNAP_DEG of the house's axes is snapped to that axis and refitted to all the cells along it, while other edges
+# keep their own direction. Geometry is worked out in cells in the "plan frame" (the map turned so the house's
+# dominant wall direction is horizontal) and only turned into millimetres at the end.
+DP_TOL_CELLS = 1.0  # Douglas-Peucker tolerance
+SNAP_DEG = 10.0  # edges this close to the house axes are snapped onto them; others stay as they are
+NOISE_CELLS = 2.2  # ...as are short edges whose ends are within the map's ±1 cell of an axis line
+NOISE_MAX_DEG = 30.0  # (but never one steeper than this)
+JOG_CELLS = 2.5  # shorter simplified edges are noise between their neighbours, not walls of their own
+STEP_CELLS = 6.0  # a shorter unsnapped edge between two parts of one wall, or between two snapped walls, is
+#                   a step of the cell staircase or a rounded corner, not a wall
+DIAG_RUN_TOL_CELLS = 1.5  # a run of simplified edges this close to one diagonal chord is one diagonal wall
+DIAG_MERGE_DEG = 8.0  # neighbouring unsnapped edges this close in direction are one wall
+HOLE_MIN_CELLS = 100  # 0.25 m²: smaller islands inside a room are not drawn
+CARPET_MIN_CELLS = 40  # 0.1 m²
+STRAIGHTEN_MIN_CELLS = 20  # smaller outlines are only simplified
+CORNER_ROUND_CELLS = 1.6  # an unsnapped edge hugging the corner of two square walls this closely is a rounded corner
+CORNER_REACH_CELLS = 4.0  # a straightened corner further than this from the traced one is not trusted
+NOTCH_MIN_CELLS = 1.5  # a perpendicular step at least this long can be the side of a real notch...
+NOTCH_RUN_CELLS = 6.0  # ...when the wall runs straight for this long on both sides of it...
+NOTCH_RMS_CELLS = 0.4  # ...(no more than this far off its own line, on average)...
+NOTCH_OFFSET_CELLS = 1.5  # ...and the two sides are this far apart: a 2-cell (100 mm) notch survives, ±1-cell noise not
+FLOOR_REGION_MIN_CELLS = 200  # 0.5 m²: unsegmented floor regions this big are drawn as "unassigned floor"
+FLOOR_LABEL0 = 32  # vector labels: 1..31 are rooms, 32.. unassigned floor regions
+DOOR_MIN_MM = 300  # narrower contacts between rooms are map noise, not openings
+DOOR_STRIP_CELLS = 2  # rooms this many unsegmented cells apart (and no wall) still meet at a doorway
+DOOR_PERP_CELLS = 2.5  # room outline edges this close to a doorway line are left out of the wall stroke there
+EXTERIOR_REACH = 3  # wall cells further than this from every room are drawn as walls of their own
+EXTERIOR_MIN_CELLS = 4
+WALL_STROKE_CELLS = 3.0  # 150 mm: two outlines either side of a wall up to 3 cells thick meet in the middle
+CALIBRATION_RANGE = (0.9, 1.1)
+
+Pt = tuple[float, float]
+
+
+def _left_turn_score(prev: tuple[int, int] | None, cur: tuple[int, int], nxt: tuple[int, int]) -> int:
+    if prev is None:
+        return 0
+    ax, ay = cur[0] - prev[0], cur[1] - prev[1]
+    bx, by = nxt[0] - cur[0], nxt[1] - cur[1]
+    cross = ax * by - ay * bx
+    return 2 if cross > 0 else 1 if cross == 0 else 0
+
+
+def _chain(edges: dict[tuple[int, int], list[tuple[int, int]]]) -> list[list[tuple[int, int]]]:
+    """Closed loops from directed unit edges with the inside on the left.
+
+    Where two loops touch at a corner, the left turn is taken, so cells that touch only diagonally get separate
+    loops (4-connectivity). Each loop starts at a corner with a single way out, so it closes on itself.
+    """
+    loops = []
+    while edges:
+        start = next((k for k, v in edges.items() if len(v) == 1), next(iter(edges)))
+        loop, prev, cur = [start], None, start
+        while True:
+            outs = edges[cur]
+            nxt = max(outs, key=lambda e: _left_turn_score(prev, cur, e)) if len(outs) > 1 else outs[0]
+            outs.remove(nxt)
+            if not outs:
+                del edges[cur]
+            prev, cur = cur, nxt
+            if cur == start:
+                break
+            loop.append(cur)
+            if cur not in edges:  # cannot happen for a well-formed boundary; never loop forever
+                break
+        loops.append(loop)
+    return loops
+
+
+def _add_cell_edges(edges: dict, gx: int, gy: int, left: bool, right: bool, below: bool, above: bool) -> None:
+    """Boundary edges of one cell on corner lattice points; corner (i, j) is the lower-left corner of cell (i, j)."""
+    if below:
+        edges.setdefault((gx, gy), []).append((gx + 1, gy))
+    if right:
+        edges.setdefault((gx + 1, gy), []).append((gx + 1, gy + 1))
+    if above:
+        edges.setdefault((gx + 1, gy + 1), []).append((gx, gy + 1))
+    if left:
+        edges.setdefault((gx, gy + 1), []).append((gx, gy))
+
+
+def _label_loops(labels: bytes, w: int, h: int, grid: Grid | None = None,
+                 contacts: dict | None = None) -> dict[int, list[list[tuple[int, int]]]]:
+    """Boundary loops of every non-zero label, in one pass over the grid.
+
+    With `grid` and `contacts`, also records where two different labels (rooms, or unassigned floor regions) meet
+    with no wall between them (directly, or across at most DOOR_STRIP_CELLS unlabelled floor cells):
+    contacts[(a, b)] gets the midpoints, in grid cells.
+    """
+    per: dict[int, dict] = {}
+    zero = bytes(w)
+    for gy in range(h):
+        row0 = gy * w
+        row = labels[row0:row0 + w]
+        if not row.strip(b"\x00"):
+            continue
+        below = labels[row0 - w:row0] if gy > 0 else zero
+        above = labels[row0 + w:row0 + 2 * w] if gy < h - 1 else zero
+        for gx in range(w):
+            lab = row[gx]
+            if not lab:
+                continue
+            l_ = gx == 0 or row[gx - 1] != lab
+            r_ = gx == w - 1 or row[gx + 1] != lab
+            b_ = below[gx] != lab
+            a_ = above[gx] != lab
+            if not (l_ or r_ or b_ or a_):
+                continue
+            _add_cell_edges(per.setdefault(lab, {}), gx, gy, l_, r_, b_, a_)
+            if contacts is not None:
+                if r_:
+                    _contact_walk(labels, grid, contacts, gx, gy, 1, 0, lab)
+                if a_:
+                    _contact_walk(labels, grid, contacts, gx, gy, 0, 1, lab)
+    return {lab: _chain(edges) for lab, edges in per.items()}
+
+
+def _contact_walk(labels: bytes, grid: Grid, contacts: dict, gx: int, gy: int, dx: int, dy: int, seg: int) -> None:
+    w, h = grid.width, grid.height
+    for k in range(1, DOOR_STRIP_CELLS + 2):
+        x, y = gx + dx * k, gy + dy * k
+        if not (0 <= x < w and 0 <= y < h):
+            return
+        i = x + w * y
+        other = labels[i]
+        if other:
+            if other != seg:
+                pair = (min(seg, other), max(seg, other))
+                contacts.setdefault(pair, []).append((gx + dx * k / 2, gy + dy * k / 2))
+            return
+        if grid.kind[i] != FLOOR:  # a wall, or outside: no doorway here
+            return
+
+
+def _set_loops(cells: set[tuple[int, int]]) -> list[list[tuple[int, int]]]:
+    edges: dict = {}
+    for x, y in cells:
+        _add_cell_edges(edges, x, y, (x - 1, y) not in cells, (x + 1, y) not in cells,
+                        (x, y - 1) not in cells, (x, y + 1) not in cells)
+    return _chain(edges)
+
+
+def _area(poly: list[Pt]) -> float:
+    """Signed area (positive counter-clockwise)."""
+    s = 0.0
+    for k in range(len(poly)):
+        x0, y0 = poly[k - 1]
+        x1, y1 = poly[k]
+        s += x0 * y1 - x1 * y0
+    return s / 2
+
+
+def _inside(pt: Pt, poly: list[Pt]) -> bool:
+    x, y = pt
+    hit = False
+    for k in range(len(poly)):
+        x0, y0 = poly[k - 1]
+        x1, y1 = poly[k]
+        if (y0 > y) != (y1 > y) and x < x0 + (y - y0) * (x1 - x0) / (y1 - y0):
+            hit = not hit
+    return hit
+
+
+def _seg_dist(p: Pt, a: Pt, b: Pt) -> float:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    n2 = dx * dx + dy * dy
+    t = 0.0 if n2 == 0 else max(0.0, min(1.0, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / n2))
+    return math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
+
+
+def _dp(pts: list[Pt], idx: list[int], tol: float) -> list[int]:
+    """Douglas-Peucker over pts[idx[0]] .. pts[idx[-1]]; returns the kept indices, both ends included."""
+    keep = {0, len(idx) - 1}
+    stack = [(0, len(idx) - 1)]
+    while stack:
+        a, b = stack.pop()
+        if b <= a + 1:
+            continue
+        pa, pb = pts[idx[a]], pts[idx[b]]
+        best, at = -1.0, a
+        for k in range(a + 1, b):
+            d = _seg_dist(pts[idx[k]], pa, pb)
+            if d > best:
+                best, at = d, k
+        if best > tol:
+            keep.add(at)
+            stack += [(a, at), (at, b)]
+    return [idx[k] for k in sorted(keep)]
+
+
+def _simplify_closed(raw: list[Pt], tol: float = DP_TOL_CELLS) -> list[int]:
+    """Douglas-Peucker on a closed loop: indices into raw, in loop order."""
+    n = len(raw)
+    corners = []
+    for i in range(n):
+        (x0, y0), (x1, y1), (x2, y2) = raw[i - 1], raw[i], raw[(i + 1) % n]
+        if abs((x1 - x0) * (y2 - y1) - (y1 - y0) * (x2 - x1)) > 1e-9:
+            corners.append(i)
+    if len(corners) < 3:
+        return corners or list(range(n))
+    cx, cy = sum(p[0] for p in raw) / n, sum(p[1] for p in raw) / n
+    a = max(corners, key=lambda i: (raw[i][0] - cx) ** 2 + (raw[i][1] - cy) ** 2)
+    pos = corners.index(a)
+    corners = corners[pos:] + corners[:pos]
+    b = max(range(len(corners)), key=lambda k: (raw[corners[k]][0] - raw[a][0]) ** 2
+            + (raw[corners[k]][1] - raw[a][1]) ** 2)
+    first = _dp(raw, corners[:b + 1], tol)
+    second = _dp(raw, corners[b:] + [a], tol)
+    return first[:-1] + second[:-1]
+
+
+def _merge_diagonal_runs(raw: list[Pt], kept: list[int]) -> list[int]:
+    """Join consecutive simplified edges into one when together they follow a single diagonal line.
+
+    A diagonal wall whose cell staircase has coarse steps can simplify to a run of short edges, each of which
+    would pass for a noisy horizontal or vertical edge on its own; this keeps such a wall diagonal.
+    """
+    n, m = len(raw), len(kept)
+    out, k = [], 0
+    while k < m:
+        out.append(kept[k])
+        best = k + 1
+        for e in range(k + 2, m + 1):
+            a, b = raw[kept[k]], raw[kept[e % m]]
+            length = math.hypot(b[0] - a[0], b[1] - a[1])
+            if length < 1e-9:
+                break
+            span = (kept[e % m] - kept[k]) % n
+            dev = max(abs((raw[(kept[k] + q) % n][0] - a[0]) * (b[1] - a[1])
+                          - (raw[(kept[k] + q) % n][1] - a[1]) * (b[0] - a[0])) / length for q in range(span + 1))
+            if dev > DIAG_RUN_TOL_CELLS:
+                break
+            if isinstance(_edge_class(a, b), float) and length >= 2 * STEP_CELLS:
+                best = e
+        k = best
+    return out
+
+
+def _edge_class(a: Pt, b: Pt) -> str | float | None:
+    """'H' or 'V' when within SNAP_DEG of a house axis, else the edge's own direction (degrees, 0..180); None if
+    the edge is too short to count as a wall of its own.
+
+    A short edge whose two ends are no more than NOISE_CELLS apart across an axis is also that axis: with every
+    cell edge uncertain by ±1 cell, its own direction means nothing. A true diagonal is never that close.
+    """
+    du, dv = b[0] - a[0], b[1] - a[1]
+    if math.hypot(du, dv) < JOG_CELLS:
+        return None
+    ang = math.degrees(math.atan2(dv, du)) % 180.0
+    off_h, off_v = min(ang, 180.0 - ang), abs(ang - 90.0)
+    if off_h <= SNAP_DEG or (abs(dv) <= NOISE_CELLS and off_h <= NOISE_MAX_DEG):
+        return "H"
+    if off_v <= SNAP_DEG or (abs(du) <= NOISE_CELLS and off_v <= NOISE_MAX_DEG):
+        return "V"
+    return ang
+
+
+def _same_class(c1: str | float | None, c2: str | float | None) -> bool:
+    if isinstance(c1, str) or isinstance(c2, str):
+        return c1 == c2
+    if c1 is None or c2 is None:
+        return False
+    d = abs(c1 - c2) % 180.0
+    return min(d, 180.0 - d) <= DIAG_MERGE_DEG
+
+
+def _fit_line(cls: str | float, pts: list[Pt]) -> tuple[Pt, Pt]:
+    """(point, unit direction) of the line through pts: along a house axis for 'H'/'V', total least squares else."""
+    n = len(pts)
+    mu, mv = sum(p[0] for p in pts) / n, sum(p[1] for p in pts) / n
+    if cls == "H":
+        return (mu, mv), (1.0, 0.0)
+    if cls == "V":
+        return (mu, mv), (0.0, 1.0)
+    suu = sum((p[0] - mu) ** 2 for p in pts)
+    svv = sum((p[1] - mv) ** 2 for p in pts)
+    suv = sum((p[0] - mu) * (p[1] - mv) for p in pts)
+    theta = 0.5 * math.atan2(2 * suv, suu - svv)
+    return (mu, mv), (math.cos(theta), math.sin(theta))
+
+
+def _line_dist(p: Pt, line: tuple[Pt, Pt]) -> float:
+    (px, py), (dx, dy) = line
+    return abs((p[0] - px) * -dy + (p[1] - py) * dx)
+
+
+def _project(p: Pt, line: tuple[Pt, Pt]) -> Pt:
+    (px, py), (dx, dy) = line
+    t = (p[0] - px) * dx + (p[1] - py) * dy
+    return px + t * dx, py + t * dy
+
+
+def _corner(l1: tuple[Pt, Pt], l2: tuple[Pt, Pt], start: Pt, end: Pt) -> list[Pt]:
+    """Where two walls meet: their intersection when it lies near the traced corner (start..end, the stretch of
+    absorbed short edges between them), else the traced corner projected onto each wall."""
+    (p1, d1), (p2, d2) = l1, l2
+    cross = d1[0] * d2[1] - d1[1] * d2[0]
+    if abs(cross) > math.sin(math.radians(15)):
+        t = ((p2[0] - p1[0]) * d2[1] - (p2[1] - p1[1]) * d2[0]) / cross
+        x = (p1[0] + t * d1[0], p1[1] + t * d1[1])
+        if _seg_dist(x, start, end) <= CORNER_REACH_CELLS:
+            return [x]
+    return [_project(start, l1), _project(end, l2)]
+
+
+def _clean(poly: list[Pt]) -> list[Pt]:
+    """Drop repeated points and merge collinear edges."""
+    out = list(poly)
+    changed = True
+    while changed and len(out) >= 3:
+        changed = False
+        for k in range(len(out)):
+            a, b, c = out[k - 1], out[k], out[(k + 1) % len(out)]
+            ab, bc = math.hypot(b[0] - a[0], b[1] - a[1]), math.hypot(c[0] - b[0], c[1] - b[1])
+            if ab < 1e-6 or bc < 1e-6:
+                del out[k]
+                changed = True
+                break
+            cross = ((b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])) / (ab * bc)
+            dot = (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1])
+            if abs(cross) < 1e-3 and dot > 0:
+                del out[k]
+                changed = True
+                break
+    return out
+
+
+def straighten(raw: list[Pt], snap: bool = True) -> list[Pt]:
+    """Simplified, straightened polygon of a traced closed loop (plan frame, cells; unit steps, no repeat).
+
+    Douglas-Peucker first; then edges within SNAP_DEG of the house axes become exactly horizontal or vertical,
+    short jogs are absorbed, neighbouring edges of the same direction are merged, each wall is refitted to every
+    traced cell edge along it, and corners are the walls' intersections. Diagonal walls keep their own angle.
+    Falls back to the plain simplified loop if straightening would change the area by more than a fifth.
+    """
+    kept = _simplify_closed(raw)
+    simple = [raw[i] for i in kept]
+    raw_area = _area(raw)
+    if not snap or len(kept) < 3 or abs(raw_area) < STRAIGHTEN_MIN_CELLS:
+        return _clean(simple)
+    kept = _merge_diagonal_runs(raw, kept)
+    segs = [(kept[t], kept[(t + 1) % len(kept)]) for t in range(len(kept))]
+    classes = [_edge_class(raw[i], raw[j]) for i, j in segs]
+    # A rotated wall's cell staircase leaves short edges at the grid's angle between pieces of the same wall, and
+    # corners come out slightly rounded.
+    real = [t for t, c in enumerate(classes) if c is not None]
+    for k, t in enumerate(real):
+        i, j = segs[t]
+        if isinstance(classes[t], float) and math.hypot(raw[j][0] - raw[i][0], raw[j][1] - raw[i][1]) < STEP_CELLS:
+            before, after = classes[real[k - 1]], classes[real[(k + 1) % len(real)]]
+            if (isinstance(before, str) and isinstance(after, str)) or (
+                    _same_class(before, after) and not _same_class(before, classes[t])):
+                classes[t] = None
+    real = [t for t, c in enumerate(classes) if c is not None]
+    start = next((t for k, t in enumerate(real) if not _same_class(classes[real[k - 1]], classes[t])), None)
+    if len(real) < 3 or start is None:
+        return _clean(simple)
+    order = list(range(start, len(segs))) + list(range(start))
+    groups: list[dict[str, Any]] = []
+    for t in order:
+        c = classes[t]
+        if groups and (c is None or _same_class(groups[-1]["cls"], c)):
+            groups[-1]["segs"].append(t)
+        else:
+            groups.append({"cls": c, "segs": [t]})
+    groups = _split_notches(groups, segs, classes, raw)
+    if len(groups) < 3:
+        return _clean(simple)
+    lines = [_fit_line(g["cls"], _group_points(g["segs"], segs, classes, raw)) for g in groups]
+    k = 0
+    while k < len(groups) and len(groups) > 3:
+        before, after = groups[k - 1]["cls"], groups[(k + 1) % len(groups)]["cls"]
+        if isinstance(groups[k]["cls"], float) and isinstance(before, str) and isinstance(after, str) \
+                and before != after:
+            l1, l2 = lines[k - 1], lines[(k + 1) % len(groups)]
+            hug = max(min(_line_dist(p, l1), _line_dist(p, l2))
+                      for p in _group_points(groups[k]["segs"], segs, classes, raw))
+            if hug <= CORNER_ROUND_CELLS:  # a rounded corner: let the two walls meet
+                for t in groups[k]["segs"]:
+                    classes[t] = None
+                groups[k - 1]["segs"] += groups[k]["segs"]
+                del groups[k]
+                del lines[k]
+                continue
+        k += 1
+    poly: list[Pt] = []
+    for k, g in enumerate(groups):
+        prev = groups[k - 1]["segs"]
+        tail = len(prev)
+        while tail > 1 and classes[prev[tail - 1]] is None:
+            tail -= 1
+        start = raw[segs[prev[tail - 1]][1]]  # end of the previous wall's last real edge
+        poly += _corner(lines[k - 1], lines[k], start, raw[segs[g["segs"][0]][0]])
+    poly = _clean(poly)
+    if len(poly) < 3:
+        return _clean(simple)
+    area = _area(poly)
+    if area * raw_area <= 0 or abs(area - raw_area) > 0.2 * abs(raw_area):
+        return _clean(simple)
+    return poly
+
+
+def _group_points(ts: list[int], segs: list[tuple[int, int]], classes: list, raw: list[Pt]) -> list[Pt]:
+    """Midpoints of the traced unit edges under the real (classified) simplified edges ts."""
+    n = len(raw)
+    pts = []
+    for t in ts:
+        if classes[t] is None:
+            continue
+        i, j = segs[t]
+        for k in range((j - i) % n or n):
+            (x0, y0), (x1, y1) = raw[(i + k) % n], raw[(i + k + 1) % n]
+            pts.append(((x0 + x1) / 2, (y0 + y1) / 2))
+    return pts
+
+
+def _split_notches(groups: list[dict[str, Any]], segs: list[tuple[int, int]], classes: list,
+                   raw: list[Pt]) -> list[dict[str, Any]]:
+    """Split a snapped wall back at a short perpendicular step when that step is a real notch, not noise.
+
+    A step of two cells is absorbed like noise at first. It is kept (as a wall of its own) when the wall runs
+    straight for NOTCH_RUN_CELLS on both sides of it and the two sides are NOTCH_OFFSET_CELLS or more apart.
+    A ±1-cell jagged edge never runs that straight between its steps.
+    """
+    def stats(ts: list[int], axis: int) -> tuple[float, float, float] | None:
+        pts = _group_points(ts, segs, classes, raw)
+        if not pts:
+            return None
+        along = [p[axis] for p in pts]
+        across = [p[1 - axis] for p in pts]
+        mean = sum(across) / len(across)
+        rms = math.sqrt(sum((a - mean) ** 2 for a in across) / len(across))
+        return max(along) - min(along) + 1.0, mean, rms
+
+    out = []
+    for g in groups:
+        cls = g["cls"]
+        if cls not in ("H", "V"):
+            out.append(g)
+            continue
+        axis = 0 if cls == "H" else 1
+        other = "V" if cls == "H" else "H"
+        pieces: list[list[int]] = [[]]
+        jogs = []
+        for t in g["segs"]:
+            i, j = segs[t]
+            du, dv = raw[j][0] - raw[i][0], raw[j][1] - raw[i][1]
+            along, across = abs(du if axis == 0 else dv), abs(dv if axis == 0 else du)
+            if classes[t] is None and pieces[-1] and across >= NOTCH_MIN_CELLS and along <= 2 * across:
+                jogs.append(t)
+                pieces.append([])
+            else:
+                pieces[-1].append(t)
+        if not jogs:
+            out.append(g)
+            continue
+        def notch(a_ts: list[int], b_ts: list[int]) -> bool:
+            a, b = stats(a_ts, axis), stats(b_ts, axis)
+            return bool(a and b and min(a[0], b[0]) >= NOTCH_RUN_CELLS and max(a[2], b[2]) <= NOTCH_RMS_CELLS
+                        and abs(a[1] - b[1]) >= NOTCH_OFFSET_CELLS)
+
+        # Merge across every step that is not a notch, until each remaining step is one between its final pieces.
+        merged, kept = pieces, jogs
+        while True:
+            k = next((k for k in range(len(kept)) if not notch(merged[k], merged[k + 1])), None)
+            if k is None:
+                break
+            merged[k:k + 2] = [merged[k] + [kept[k]] + merged[k + 1]]
+            del kept[k]
+        for k, piece in enumerate(merged):
+            if k:
+                classes[kept[k - 1]] = other
+                out.append({"cls": other, "segs": [kept[k - 1]]})
+            out.append({"cls": cls, "segs": piece})
+    return out
+
+
+@dataclass
+class Plan:
+    """The straightened vector plan, in plan-frame millimetres (calibrated): x along the house, y up."""
+
+    rotation_deg: float
+    factor: float
+    rooms: dict[str, dict[str, Any]]
+    floors: dict[str, dict[str, Any]]  # unsegmented floor regions ("floor-1", ...): polygon, holes, label, area
+    walls: list[list[Pt]]
+    exterior_walls: list[list[Pt]]  # open centre lines, or closed outlines (first point repeated)
+    doorways: list[dict[str, Any]]
+    carpet: list[list[Pt]]
+    dock: Pt | None
+    warnings: list[str]
+
+    def bounds(self) -> tuple[float, float, float, float]:
+        pts = [p for r in list(self.rooms.values()) + list(self.floors.values()) for p in r["polygon"]]
+        pts += [p for line in self.walls + self.exterior_walls for p in line]
+        if self.dock:
+            pts.append(self.dock)
+        if not pts:
+            return 0.0, 0.0, 1000.0, 1000.0
+        return (min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts))
+
+
+class _Frame:
+    """Map cells <-> plan frame: the plan is the map turned by -angle about the map origin, then scaled."""
+
+    def __init__(self, grid: Grid, angle_deg: float, factor: float):
+        self.left, self.top = grid.left, grid.top
+        self.c, self.s = math.cos(math.radians(angle_deg)), math.sin(math.radians(angle_deg))
+        self.mm = RESOLUTION_MM * factor
+
+    def cells(self, x: float, y: float) -> Pt:
+        """Map cells (cell centres on integers) to plan-frame cells."""
+        return x * self.c + y * self.s, y * self.c - x * self.s
+
+    def corner(self, i: int, j: int) -> Pt:
+        """Grid corner lattice point to plan-frame cells."""
+        return self.cells(i - 0.5 + self.left, j - 0.5 + self.top)
+
+    def grid(self, gx: float, gy: float) -> Pt:
+        return self.cells(gx + self.left, gy + self.top)
+
+    def map_mm(self, u: float, v: float) -> Pt:
+        """Plan-frame cells back to (uncalibrated) map millimetres."""
+        return ((u * self.c - v * self.s) * RESOLUTION_MM, (u * self.s + v * self.c) * RESOLUTION_MM)
+
+    def out(self, pts: list[Pt]) -> list[Pt]:
+        return [(round(u * self.mm, 1), round(v * self.mm, 1)) for u, v in pts]
+
+
+def _doorways(contacts: dict, frame: _Frame) -> list[dict[str, Any]]:
+    """One doorway per connected run of contacts between the same two rooms."""
+    found = []
+    for (a, b), mids in sorted(contacts.items()):
+        buckets: dict[tuple[int, int], list[int]] = {}
+        for k, (x, y) in enumerate(mids):
+            buckets.setdefault((math.floor(x), math.floor(y)), []).append(k)
+        seen = [False] * len(mids)
+        for k0 in range(len(mids)):
+            if seen[k0]:
+                continue
+            seen[k0] = True
+            cluster, todo = [], [k0]
+            while todo:
+                k = todo.pop()
+                cluster.append(k)
+                x, y = mids[k]
+                bx, by = math.floor(x), math.floor(y)
+                for nx in (bx - 1, bx, bx + 1):
+                    for ny in (by - 1, by, by + 1):
+                        for j in buckets.get((nx, ny), ()):
+                            if not seen[j] and abs(mids[j][0] - x) <= 1.01 and abs(mids[j][1] - y) <= 1.01:
+                                seen[j] = True
+                                todo.append(j)
+            pts = [frame.grid(*mids[k]) for k in cluster]
+            (mu, mv), d = _fit_line(0.0, pts) if len(pts) > 1 else ((pts[0][0], pts[0][1]), (1.0, 0.0))
+            ang = math.degrees(math.atan2(d[1], d[0])) % 180.0
+            if min(ang, 180.0 - ang) <= SNAP_DEG:
+                d = (1.0, 0.0)
+            elif abs(ang - 90.0) <= SNAP_DEG:
+                d = (0.0, 1.0)
+            ts = [(p[0] - mu) * d[0] + (p[1] - mv) * d[1] for p in pts]
+            t0, t1 = min(ts), max(ts)
+            width_cells = t1 - t0 + 1.0
+            if width_cells * RESOLUTION_MM < DOOR_MIN_MM:
+                continue
+            tc = (t0 + t1) / 2
+            centre = (mu + d[0] * tc, mv + d[1] * tc)
+            half = width_cells / 2
+            found.append({
+                "rooms": [a, b],
+                "centre": centre,
+                "direction": d,
+                "half_width": half,
+                "ends": [(centre[0] - d[0] * half, centre[1] - d[1] * half),
+                         (centre[0] + d[0] * half, centre[1] + d[1] * half)],
+                "width_cells": width_cells,
+            })
+    return found
+
+
+def _cut_doorways(edges: list[list[Pt]], doorways: list[dict[str, Any]]) -> list[list[Pt]]:
+    """Wall segments with the parts that run across a doorway removed."""
+    out = edges
+    for door in doorways:
+        (cx, cy), (dx, dy), half = door["centre"], door["direction"], door["half_width"]
+        nxt = []
+        for a, b in out:
+            ex, ey = b[0] - a[0], b[1] - a[1]
+            length = math.hypot(ex, ey)
+            near = all(abs((p[0] - cx) * -dy + (p[1] - cy) * dx) <= DOOR_PERP_CELLS for p in (a, b))
+            if length < 1e-9 or not near or abs(ex * dx + ey * dy) / length < math.cos(math.radians(20)):
+                nxt.append([a, b])
+                continue
+            ta = (a[0] - cx) * dx + (a[1] - cy) * dy
+            tb = (b[0] - cx) * dx + (b[1] - cy) * dy
+
+            def at(t: float) -> Pt:
+                f = (t - ta) / (tb - ta)
+                return a[0] + f * ex, a[1] + f * ey
+
+            lo, hi = min(ta, tb), max(ta, tb)
+            pieces = []
+            if lo < -half:
+                pieces.append((lo, min(hi, -half)))
+            if hi > half:
+                pieces.append((max(lo, half), hi))
+            for p0, p1 in pieces:
+                if p1 - p0 > 1e-6:
+                    seg = [at(p0), at(p1)]
+                    nxt.append(seg if ta < tb else seg[::-1])
+        out = nxt
+    return out
+
+
+def _vector_labels(grid: Grid) -> tuple[bytes, dict[int, dict[str, Any]]]:
+    """Room ids per cell, plus a label (FLOOR_LABEL0 + k) for every 4-connected unsegmented floor region of at
+    least FLOOR_REGION_MIN_CELLS, such as a hallway the robot left out of every room."""
+    w, h = grid.width, grid.height
+    labels = bytearray(grid.room)
+    seen = bytearray(w * h)
+    regions: dict[int, dict[str, Any]] = {}
+    kind = grid.kind
+    floor = bytes([FLOOR])
+    pos = kind.find(floor)
+    while pos != -1:
+        if not seen[pos] and not labels[pos]:
+            seen[pos] = 1
+            cells, todo = [pos], [pos]
+            while todo:
+                i = todo.pop()
+                x = i % w
+                for j, ok in ((i - 1, x > 0), (i + 1, x < w - 1), (i - w, i >= w), (i + w, i < w * (h - 1))):
+                    if ok and not seen[j] and kind[j] == FLOOR and not labels[j]:
+                        seen[j] = 1
+                        cells.append(j)
+                        todo.append(j)
+            if len(cells) >= FLOOR_REGION_MIN_CELLS and FLOOR_LABEL0 + len(regions) <= 255:
+                lab = FLOOR_LABEL0 + len(regions)
+                for i in cells:
+                    labels[i] = lab
+                cx = sum(i % w for i in cells) / len(cells)
+                cy = sum(i // w for i in cells) / len(cells)
+                best = min(cells, key=lambda i: (i % w - cx) ** 2 + (i // w - cy) ** 2)
+                regions[lab] = {"cells": len(cells), "label": (best % w, best // w)}
+        pos = kind.find(floor, pos + 1)
+    return bytes(labels), regions
+
+
+def _label_name(lab: int) -> int | str:
+    return lab if lab < FLOOR_LABEL0 else f"floor-{lab - FLOOR_LABEL0 + 1}"
+
+
+def _exterior_wall_cells(grid: Grid, labels: bytes) -> list[set[tuple[int, int]]]:
+    """Groups (8-connected) of wall cells with no room or floor region cell within EXTERIOR_REACH cells."""
+    w, h, reach = grid.width, grid.height, EXTERIOR_REACH
+    to_bits = bytes.maketrans(bytes(range(256)), b"0" + b"1" * 255)
+    wall_bits = bytes.maketrans(bytes(range(256)), bytes(49 if k == WALL else 48 for k in range(256)))
+    full = (1 << w) - 1
+    near = []
+    for gy in range(h):
+        m = int(labels[gy * w:(gy + 1) * w].translate(to_bits), 2)
+        d = m
+        for k in range(1, reach + 1):
+            d |= (m << k) | (m >> k)
+        near.append(d & full)
+    cells: set[tuple[int, int]] = set()
+    for gy in range(h):
+        walls = int(grid.kind[gy * w:(gy + 1) * w].translate(wall_bits), 2)
+        if not walls:
+            continue
+        block = 0
+        for y in range(max(0, gy - reach), min(h, gy + reach + 1)):
+            block |= near[y]
+        lone = walls & ~block
+        if lone:
+            bits = format(lone, f"0{w}b")
+            cells.update((gx, gy) for gx, ch in enumerate(bits) if ch == "1")
+    groups = []
+    while cells:
+        seed = cells.pop()
+        group, todo = {seed}, [seed]
+        while todo:
+            x, y = todo.pop()
+            for nx in (x - 1, x, x + 1):
+                for ny in (y - 1, y, y + 1):
+                    if (nx, ny) in cells:
+                        cells.remove((nx, ny))
+                        group.add((nx, ny))
+                        todo.append((nx, ny))
+        if len(group) >= EXTERIOR_MIN_CELLS:
+            groups.append(group)
+    return groups
+
+
+def _thin_wall(cells: set[tuple[int, int]], frame: _Frame) -> list[Pt] | None:
+    """A straight wall a few cells thick as its centre line (two points), or None if the cells are not one."""
+    pts = [frame.grid(x, y) for x, y in cells]
+    (mu, mv), d = _fit_line(0.0, pts)
+    ang = math.degrees(math.atan2(d[1], d[0])) % 180.0
+    if min(ang, 180.0 - ang) <= SNAP_DEG:
+        d = (1.0, 0.0)
+    elif abs(ang - 90.0) <= SNAP_DEG:
+        d = (0.0, 1.0)
+    ts = [(p[0] - mu) * d[0] + (p[1] - mv) * d[1] for p in pts]
+    off = [(p[0] - mu) * -d[1] + (p[1] - mv) * d[0] for p in pts]
+    if max(off) - min(off) > 3.0 or max(ts) - min(ts) < 3.0:
+        return None
+    mid = (max(off) + min(off)) / 2
+    cu, cv = mu - d[1] * mid, mv + d[0] * mid
+    return [(cu + d[0] * (min(ts) - 0.5), cv + d[1] * (min(ts) - 0.5)),
+            (cu + d[0] * (max(ts) + 0.5), cv + d[1] * (max(ts) + 0.5))]
+
+
+def vectorize(grid: Grid, result: dict[str, Any], factor: float = 1.0) -> Plan:
+    """The straightened plan: room polygons, walls with doorway gaps, exterior walls, doorways, carpet and dock.
+
+    `result` is measure()'s result for the same grid (its dominant angle and room labels are used).
+    """
+    angle = float(result["house"].get("dominant_angle_deg", 0.0))
+    frame = _Frame(grid, angle, factor)
+    warnings: list[str] = []
+    contacts: dict[tuple[int, int], list[Pt]] = {}
+    labels, regions = _vector_labels(grid)
+    loops = _label_loops(labels, grid.width, grid.height, grid, contacts)
+
+    rooms: dict[str, dict[str, Any]] = {}
+    floors: dict[str, dict[str, Any]] = {}
+    outline_edges: list[list[Pt]] = []
+    for seg in sorted(loops):
+        traced = [[frame.corner(i, j) for i, j in loop] for loop in loops[seg]]
+        areas = [_area(p) for p in traced]
+        outers = [k for k, a in enumerate(areas) if a > 0]
+        if not outers:
+            continue
+        main = max(outers, key=lambda k: areas[k])
+        dropped = sum(areas[k] for k in outers if k != main) * CELL_M2
+        if dropped >= 1.0 and seg < FLOOR_LABEL0:
+            warnings.append(f"Room {seg} has {dropped:.1f} m² in separate pieces; the plan draws its largest piece.")
+        poly = straighten(traced[main])
+        holes = [straighten(traced[k]) for k, a in enumerate(areas)
+                 if a < 0 and -a >= HOLE_MIN_CELLS and _inside(traced[k][0], traced[main])]
+        holes = [hp for hp in holes if len(hp) >= 3]
+        for ring in [poly] + holes:
+            outline_edges += [[ring[k - 1], ring[k]] for k in range(len(ring))]
+        if seg >= FLOOR_LABEL0:
+            reg = regions[seg]
+            area = reg["cells"] * CELL_M2 * factor * factor
+            floors[_label_name(seg)] = {
+                "polygon": frame.out(poly),
+                "holes": [frame.out(hp) for hp in holes],
+                "label": frame.out([frame.grid(*reg["label"])])[0],
+                "area_m2": round(area, 2),
+                "area_ft2": round(area * M2_TO_FT2, 1),
+            }
+            continue
+        info = result["rooms"].get(str(seg), {})
+        label = info.get("label_mm")
+        rooms[str(seg)] = {
+            "polygon": frame.out(poly),
+            "holes": [frame.out(hp) for hp in holes],
+            "label": frame.out([frame.cells(label[0] / RESOLUTION_MM, label[1] / RESOLUTION_MM)])[0] if label else None,
+        }
+
+    doors = _doorways(contacts, frame)
+    walls = [frame.out(seg) for seg in _cut_doorways(outline_edges, doors)]
+    exterior = []
+    for group in _exterior_wall_cells(grid, labels):
+        line = _thin_wall(group, frame)
+        if line:
+            exterior.append(frame.out(line))
+            continue
+        traced = [[frame.corner(i, j) for i, j in loop] for loop in _set_loops(group)]
+        outer = straighten(max(traced, key=_area))
+        exterior.append(frame.out(outer + outer[:1]))  # closed: first point repeated
+
+    carpet = []
+    for loop in _label_loops(grid.carpet, grid.width, grid.height).get(1, []):
+        traced = [frame.corner(i, j) for i, j in loop]
+        if abs(_area(traced)) >= CARPET_MIN_CELLS:
+            carpet.append(frame.out(straighten(traced, snap=False)))
+
+    doorways = []
+    for door in doors:
+        mx, my = frame.map_mm(*door["centre"])
+        width = door["width_cells"] * frame.mm
+        doorways.append({
+            "rooms": [_label_name(lab) for lab in door["rooms"]],
+            "width_mm": int(round(width)),
+            "width_ft_in": ft_in(width),
+            "centre_mm": [round(mx), round(my)],
+            "plan_centre_mm": frame.out([door["centre"]])[0],
+            "plan_ends_mm": frame.out(door["ends"]),
+        })
+    dock = None
+    if grid.charger:
+        dock = frame.out([frame.cells(grid.charger[0] / RESOLUTION_MM, grid.charger[1] / RESOLUTION_MM)])[0]
+        for fl in floors.values():  # keep a floor region's label off the dock marker
+            (lx, ly), poly = fl["label"], fl["polygon"]
+            if math.hypot(lx - dock[0], ly - dock[1]) < 900 * factor:
+                wide = max(p[0] for p in poly) - min(p[0] for p in poly) >= max(p[1] for p in poly) - min(
+                    p[1] for p in poly)
+                for step in (1, -1, 2, -2):
+                    shift = step * 1500 * factor
+                    cand = (lx + shift, ly) if wide else (lx, ly + shift)
+                    if _inside(cand, poly) and math.hypot(cand[0] - dock[0], cand[1] - dock[1]) >= 900 * factor:
+                        fl["label"] = (round(cand[0], 1), round(cand[1], 1))
+                        break
+    return Plan(round(-angle, 1) + 0.0, factor, rooms, floors, walls, exterior, doorways, carpet, dock, warnings)
+
+
+# ---- calibration ------------------------------------------------------------------
+_NUM = r"\s*(-?\d+(?:\.\d+)?)\s*"
+_CAL_RE = re.compile(rf"{_NUM},{_NUM}\s{_NUM},{_NUM}={_NUM}(?:mm)?\s*")
+
+
+def parse_calibration(text: str) -> dict[str, Any]:
+    """'X0,Y0 X1,Y1=MM' (map millimetres of a wall's two ends, then its tape-measured length) to a scale factor.
+
+    Raises ValueError for bad syntax or a factor outside CALIBRATION_RANGE.
+    """
+    m = _CAL_RE.fullmatch(text or "")
+    if not m:
+        raise ValueError(f"--calibrate wants \"X0,Y0 X1,Y1=MM\" (map millimetres of both ends of one wall, then its "
+                         f"tape-measured length in mm), got {text!r}.")
+    x0, y0, x1, y1, tape = (float(v) for v in m.groups())
+    dist = math.hypot(x1 - x0, y1 - y0)
+    if dist < 100 or tape <= 0:
+        raise ValueError("--calibrate needs two different points at least 100 mm apart and a positive tape length.")
+    factor = tape / dist
+    lo, hi = CALIBRATION_RANGE
+    if not lo <= factor <= hi:
+        raise ValueError(f"--calibrate refused: the tape says {tape:g} mm but the map says {dist:.0f} mm, a factor "
+                         f"of {factor:.3f}, outside {lo}-{hi}. The robot's map is never that far off, so the two "
+                         f"points are probably not the ends of the wall you measured. Read them again from `map` "
+                         f"or rooms.json. Nothing was written.")
+    return {"factor": factor, "source": {"method": "tape", "from_mm": [x0, y0], "to_mm": [x1, y1],
+                                         "map_distance_mm": round(dist, 1), "tape_mm": tape}}
+
+
+def apply_scale(result: dict[str, Any], factor: float, source: dict[str, Any] | None = None) -> None:
+    """Scale every length and area in measure()'s result by one isotropic factor (areas by its square).
+
+    Robot map coordinates (bbox_mm, label_mm, dock_mm, virtual walls, no-go areas) are left alone: they address
+    the robot's own map and must keep matching it.
+    """
+    f, f2 = factor, factor * factor
+    result["scale_factor"] = round(f, 6)
+    result["scale_source"] = source or {"method": "none", "note": "map scale as reported by the robot"}
+    for r in result["rooms"].values():
+        for key in ("width_mm", "depth_mm", "perimeter_mm"):
+            r[key] = int(round(r[key] * f))
+        r["width_ft_in"], r["depth_ft_in"] = ft_in(r["width_mm"]), ft_in(r["depth_mm"])
+        area = r["cells"] * CELL_M2 * f2
+        r["area_m2"], r["area_ft2"] = round(area, 2), round(area * M2_TO_FT2, 1)
+        r["carpet_m2"] = round(r["carpet_m2"] * f2, 2)
+    house = result["house"]
+    for key in ("width_mm", "depth_mm"):
+        if key in house:
+            house[key] = int(round(house[key] * f))
+            house[key.replace("_mm", "_ft_in")] = ft_in(house[key])
+    for key in ("floor_area", "room_area"):
+        m2 = house[f"{key}_m2"] * f2
+        house[f"{key}_m2"], house[f"{key}_ft2"] = round(m2, 2), round(m2 * M2_TO_FT2, 1)
+    house["unsegmented_floor_m2"] = round(house["unsegmented_floor_m2"] * f2, 2)
+
+
+def attach_plan(result: dict[str, Any], plan: Plan) -> None:
+    """Add the plan's rotation, room polygons and doorways to measure()'s (already scaled) result."""
+    result["plan"] = {
+        "rotation_deg": plan.rotation_deg,
+        "frame": ("floorplan.svg, floorplan.dxf and every plan_* value: the map turned by rotation_deg "
+                  "(counter-clockwise) about the map origin so the house's main walls are horizontal, then "
+                  "multiplied by scale_factor; millimetres, y up"),
+    }
+    for key, r in result["rooms"].items():
+        p = plan.rooms.get(key)
+        r["plan_polygon_mm"] = [list(pt) for pt in p["polygon"]] if p else []
+        r["plan_holes_mm"] = [[list(pt) for pt in hole] for hole in p["holes"]] if p else []
+    result["doorways"] = plan.doorways
+    result["unassigned_floor"] = [
+        {"id": key, "area_m2": f["area_m2"], "area_ft2": f["area_ft2"],
+         "plan_polygon_mm": [list(pt) for pt in f["polygon"]],
+         "plan_holes_mm": [[list(pt) for pt in hole] for hole in f["holes"]]}
+        for key, f in plan.floors.items()]
+    result["warnings"].extend(plan.warnings)
+
+
+# ---- SVG ---------------------------------------------------------------------------
+SVG_WALL = "#26262a"
+SVG_DIM = "#b0392b"
+SVG_TEXT = "#1e1e22"
+SVG_FONT = "-apple-system, 'Helvetica Neue', Helvetica, Arial, sans-serif"
+
+
+def _hex(rgb: tuple[int, int, int]) -> str:
+    return "#{:02x}{:02x}{:02x}".format(*rgb)
+
+
+def _pts(poly: list[Pt]) -> str:
+    """SVG points: plan y is up, SVG y is down."""
+    return " ".join(f"{u:.1f},{-v:.1f}" for u, v in poly)
+
+
+def _path(polys: list[list[Pt]], closed: bool) -> str:
+    out = []
+    for poly in polys:
+        if len(poly) < 2:
+            continue
+        out.append("M" + " L".join(f"{u:.1f},{-v:.1f}" for u, v in poly) + (" Z" if closed else ""))
+    return " ".join(out)
+
+
+def _text(x: float, y: float, text: str, size: float, *, weight: str = "normal", fill: str = SVG_TEXT,
+          rotate: float = 0.0, cls: str = "") -> str:
+    """One centred text line at plan (x, y)."""
+    tr = f' transform="rotate({rotate:g} {x:.1f} {-y:.1f})"' if rotate else ""
+    c = f' class="{cls}"' if cls else ""
+    return (f'<text{c} x="{x:.1f}" y="{-y:.1f}" font-size="{size:.0f}" font-weight="{weight}" fill="{fill}" '
+            f'text-anchor="middle" dominant-baseline="central"{tr}>{xml_escape(text)}</text>')
+
+
+def room_label_lines(r: dict[str, Any]) -> list[str]:
+    return [r["name"],
+            f"{r['width_mm'] / 1000:.2f} × {r['depth_mm'] / 1000:.2f} m · {r['area_m2']:.1f} m²",
+            f"{r['width_ft_in']} × {r['depth_ft_in']} · {r['area_ft2']:.0f} ft²"]
+
+
+def _dim_text(mm: float) -> str:
+    return f"{mm / 1000:.2f} m ({ft_in(mm)})"
+
+
+def _text_limits(plan: Plan) -> tuple[float, float]:
+    """Smallest and largest label size for this plan (mm). The smallest stays readable with the whole house in
+    view (0.85 % of its longer side, never under 80 mm); both are picked on the uncalibrated plan, so a
+    calibration scales every text exactly."""
+    u0, v0, u1, v1 = plan.bounds()
+    f = plan.factor
+    smallest = max(80.0, max(u1 - u0, v1 - v0) / f * 0.0085)
+    return smallest * f, max(smallest, 260.0) * f
+
+
+def fit_label(r: dict[str, Any], rw: float, rd: float, plan: Plan) -> tuple[list[str], float]:
+    """A room's label lines and name size: in proportion to the room, shrunk to fit its width and depth, never
+    under the readable minimum (a room too narrow even then drops the feet-and-inches line)."""
+    lo, hi = _text_limits(plan)
+    lines = room_label_lines(r)
+    size = max(lo, min(hi, math.sqrt(max(rw * rd, 0.0)) * 0.065))
+
+    def fits(ls: list[str]) -> float:
+        longest = max(len(ls[0]) * 1.1, *(len(t) * 0.75 for t in ls[1:]))
+        return min(size, 0.85 * rw / (0.56 * max(longest, 1)), rd / (1.6 + 1.3 * len(ls)))
+
+    best = fits(lines)
+    if best < lo:
+        lines = lines[:2]
+        best = fits(lines)
+    return lines, max(lo, best)
+
+
+def render_svg(plan: Plan, result: dict[str, Any]) -> str:
+    """The straightened plan as a true-scale SVG: viewBox in plan millimetres (1 unit = 1 mm)."""
+    rooms = result.get("rooms", {})
+    f = plan.factor
+    u0, v0, u1, v1 = plan.bounds()
+    margin = 600.0
+    footer = 500.0
+    lo, _ = _text_limits(plan)
+    vb = (u0 - margin, -v1 - margin, (u1 - u0) + 2 * margin, (v1 - v0) + 2 * margin + footer)
+    wall_w = WALL_STROKE_CELLS * RESOLUTION_MM * f
+    out = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{vb[0]:.1f} {vb[1]:.1f} {vb[2]:.1f} {vb[3]:.1f}" '
+        f'font-family="{SVG_FONT}" data-units="mm" data-rotation-deg="{plan.rotation_deg:g}" '
+        f'data-scale-factor="{f:.6f}">',
+        "<title>Floor plan</title>",
+        f"<desc>True scale: 1 unit = 1 mm. The map is turned {plan.rotation_deg:g}° so the main walls are "
+        f"horizontal. Scale factor {f:.4f}. Sizes are ±{RESOLUTION_MM} mm.</desc>",
+        "<defs>",
+        '<pattern id="carpet-hatch" patternUnits="userSpaceOnUse" width="120" height="120" '
+        'patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="120" stroke="#968270" stroke-width="16" '
+        'stroke-opacity="0.45"/></pattern>',
+        "</defs>",
+        f'<rect x="{vb[0]:.1f}" y="{vb[1]:.1f}" width="{vb[2]:.1f}" height="{vb[3]:.1f}" fill="#ffffff"/>',
+        '<g id="rooms" stroke="none">',
+    ]
+    for key, p in plan.rooms.items():
+        seg = int(key)
+        tint = _hex(ROOM_TINTS[(seg - 1) % len(ROOM_TINTS)])
+        out.append(f'<polygon class="room" data-room="{seg}" points="{_pts(p["polygon"])}" fill="{tint}"/>')
+        for hole in p["holes"]:
+            out.append(f'<polygon class="hole" data-room="{seg}" points="{_pts(hole)}" fill="#e6e6e8"/>')
+    for key, fl in plan.floors.items():
+        out.append(f'<polygon class="floor" data-floor="{key}" points="{_pts(fl["polygon"])}" '
+                   f'fill="{_hex(FLOOR_RGB)}"/>')
+        for hole in fl["holes"]:
+            out.append(f'<polygon class="hole" data-floor="{key}" points="{_pts(hole)}" fill="#e6e6e8"/>')
+    out.append("</g>")
+    if plan.carpet:
+        out.append(f'<g id="carpet"><path d="{_path(plan.carpet, True)}" fill="url(#carpet-hatch)" '
+                   'fill-rule="evenodd" stroke="none"/></g>')
+    out.append(f'<g id="walls" fill="none" stroke="{SVG_WALL}" stroke-width="{wall_w:.0f}" stroke-linecap="square">')
+    if plan.walls:
+        out.append(f'<path class="wall" d="{_path(plan.walls, False)}"/>')
+    for poly in plan.exterior_walls:
+        if len(poly) > 2 and poly[0] == poly[-1]:
+            out.append(f'<polygon class="exterior-wall" points="{_pts(poly[:-1])}" fill="{SVG_WALL}" '
+                       f'stroke-width="{wall_w / 2:.0f}" stroke-linejoin="round"/>')
+        else:
+            out.append(f'<path class="exterior-wall" d="{_path([poly], False)}"/>')
+    out.append("</g>")
+    out.append(f'<g id="doors" fill="none" stroke="#9a9aa0" stroke-width="{12 * f:.0f}" stroke-dasharray="60 40">')
+    for d in plan.doorways:
+        out.append(f'<path class="door" data-rooms="{d["rooms"][0]} {d["rooms"][1]}" '
+                   f'd="{_path([d["plan_ends_mm"]], False)}"/>')
+    out.append("</g>")
+
+    dims, labels = ['<g id="dimensions">'], ['<g id="labels">']
+    for key, p in plan.rooms.items():
+        r = rooms.get(key)
+        if not r or len(p["polygon"]) < 3:
+            continue
+        ru0 = min(q[0] for q in p["polygon"])
+        ru1 = max(q[0] for q in p["polygon"])
+        rv0 = min(q[1] for q in p["polygon"])
+        rv1 = max(q[1] for q in p["polygon"])
+        rw, rd = ru1 - ru0, rv1 - rv0
+        lines, size = fit_label(r, rw, rd, plan)
+        dsize = max(lo * 0.8, min(size * 0.62, rw / 9, rd / 9))
+        tick = dsize * 0.5
+        sw = max(8.0, dsize * 0.1)
+        inset = wall_w / 2 + dsize * 1.6
+        # Width along the top wall, depth along the left wall, both just inside the room.
+        y = rv1 - inset
+        x = ru0 + inset
+        dims.append(f'<g class="dimension" data-room="{key}" stroke="{SVG_DIM}" stroke-width="{sw:.0f}" '
+                    f'fill="none">')
+        dims.append(f'<path d="M{ru0:.1f},{-y:.1f} L{ru1:.1f},{-y:.1f} M{ru0:.1f},{-y - tick:.1f} '
+                    f'L{ru0:.1f},{-y + tick:.1f} M{ru1:.1f},{-y - tick:.1f} L{ru1:.1f},{-y + tick:.1f}"/>')
+        dims.append(f'<path d="M{x:.1f},{-rv0:.1f} L{x:.1f},{-rv1:.1f} M{x - tick:.1f},{-rv0:.1f} '
+                    f'L{x + tick:.1f},{-rv0:.1f} M{x - tick:.1f},{-rv1:.1f} L{x + tick:.1f},{-rv1:.1f}"/>')
+        dims.append("</g>")
+        dims.append(_text((ru0 + ru1) / 2, y - dsize * 0.75, _dim_text(r["width_mm"]), dsize, fill=SVG_DIM,
+                          cls="dim-width"))
+        dims.append(_text(x + dsize * 0.75, (rv0 + rv1) / 2, _dim_text(r["depth_mm"]), dsize, fill=SVG_DIM,
+                          rotate=-90, cls="dim-depth"))
+        lx, ly = p["label"] or ((ru0 + ru1) / 2, (rv0 + rv1) / 2)
+        sizes = [size] + [size * 0.72] * (len(lines) - 1)
+        total = sum(s * 1.3 for s in sizes)
+        # Keep the label clear of the depth text on the left and the width text at the top when the room allows.
+        half = max(len(t) * 0.6 * sz for t, sz in zip(lines, sizes)) / 2
+        left_clear, right_wall = x + dsize * 1.4, ru1 - wall_w / 2
+        if lx - half < left_clear and left_clear + half <= right_wall:
+            lx = left_clear + half
+        top_clear, floor_wall = y - dsize * 1.4, rv0 + wall_w / 2
+        if ly + total / 2 > top_clear and top_clear - total >= floor_wall:
+            ly = top_clear - total / 2
+        cy = ly + total / 2
+        labels.append(f'<g class="label" data-room="{key}" stroke="#ffffff" stroke-width="{size * 0.12:.0f}" '
+                      'paint-order="stroke" stroke-linejoin="round">')
+        for text, s in zip(lines, sizes):
+            cy -= s * 0.65
+            labels.append(_text(lx, cy, text, s, weight="600" if s == size else "normal"))
+            cy -= s * 0.65
+        labels.append("</g>")
+    for key, fl in plan.floors.items():
+        lx, ly = fl["label"]
+        size = lo * 0.9
+        labels.append(f'<g class="floor-label" data-floor="{key}" fill-opacity="0.75">')
+        labels.append(_text(lx, ly + size * 0.7, "unassigned floor", size, fill="#6e6e74"))
+        labels.append(_text(lx, ly - size * 0.7, f"{fl['area_m2']:.1f} m² · {fl['area_ft2']:.0f} ft²", size * 0.85,
+                            fill="#6e6e74"))
+        labels.append("</g>")
+    out += dims + ["</g>"] + labels + ["</g>"]
+
+    if plan.dock:
+        dx, dy = plan.dock
+        rad = 130 * f
+        out.append(f'<g id="dock"><circle cx="{dx:.1f}" cy="{-dy:.1f}" r="{rad:.0f}" fill="{_hex(DOCK_RGB)}" '
+                   f'stroke="#ffffff" stroke-width="{rad * 0.25:.0f}"/>'
+                   f'<text x="{dx + rad * 1.5:.1f}" y="{-dy:.1f}" font-size="{rad * 1.2:.0f}" fill="{_hex(DOCK_RGB)}" '
+                   f'dominant-baseline="central" stroke="#ffffff" stroke-width="{rad * 0.2:.0f}" '
+                   f'paint-order="stroke">dock</text></g>')
+
+    bx, by = u0, -(v0 - margin * 0.6)
+    out.append(f'<g id="scale-bar" data-length-mm="1000">'
+               f'<rect x="{bx:.1f}" y="{by:.1f}" width="1000" height="40" fill="{SVG_TEXT}"/>'
+               f'<path d="M{bx:.1f},{by - 50:.1f} L{bx:.1f},{by + 90:.1f} M{bx + 1000:.1f},{by - 50:.1f} '
+               f'L{bx + 1000:.1f},{by + 90:.1f}" stroke="{SVG_TEXT}" stroke-width="16"/>'
+               f'<text x="{bx + 1100:.1f}" y="{by + 20:.1f}" font-size="160" fill="{SVG_TEXT}" '
+               f'dominant-baseline="central">1 m</text></g>')
+    cal = "" if abs(f - 1) < 1e-9 else f" · tape-calibrated ×{f:.4f}"
+    note = (f"1 unit = 1 mm · turned {plan.rotation_deg:g}° · sizes ±{RESOLUTION_MM} mm{cal} · "
+            "furniture against a wall can make a room measure small")
+    out.append(f'<text id="note" x="{bx:.1f}" y="{by + 300:.1f}" font-size="110" fill="#6e6e74">'
+               f"{xml_escape(note)}</text>")
+    out.append("</svg>")
+    return "\n".join(out) + "\n"
+
+
+# ---- DXF ---------------------------------------------------------------------------
+DXF_LAYERS = (("WALLS", 7), ("ROOMS", 3), ("DOORS", 1), ("TEXT", 5))
+
+
+def _dxf_str(text: str) -> str:
+    """ASCII for an R12 TEXT: plain characters kept, others as \\U+XXXX."""
+    text = text.replace("×", "x").replace("²", "2").replace("·", "-").replace("\n", " ")
+    return "".join(ch if 32 <= ord(ch) < 127 else f"\\U+{ord(ch):04X}" for ch in text)
+
+
+def render_dxf(plan: Plan, result: dict[str, Any]) -> str:
+    """ASCII DXF R12 of the plan: layers WALLS, ROOMS, DOORS and TEXT, millimetres, plan frame (y up)."""
+    rows: list[tuple[int, Any]] = []
+
+    def add(*pairs: tuple[int, Any]) -> None:
+        rows.extend(pairs)
+
+    def num(v: float) -> str:
+        return f"{v:.1f}"
+
+    u0, v0, u1, v1 = plan.bounds()
+    add((0, "SECTION"), (2, "HEADER"),
+        (9, "$ACADVER"), (1, "AC1009"),
+        (9, "$INSUNITS"), (70, 4),
+        (9, "$EXTMIN"), (10, num(u0)), (20, num(v0)), (30, "0.0"),
+        (9, "$EXTMAX"), (10, num(u1)), (20, num(v1)), (30, "0.0"),
+        (0, "ENDSEC"))
+    add((0, "SECTION"), (2, "TABLES"),
+        (0, "TABLE"), (2, "LTYPE"), (70, 1),
+        (0, "LTYPE"), (2, "CONTINUOUS"), (70, 0), (3, "Solid line"), (72, 65), (73, 0), (40, "0.0"),
+        (0, "ENDTAB"),
+        (0, "TABLE"), (2, "LAYER"), (70, len(DXF_LAYERS)))
+    for name, colour in DXF_LAYERS:
+        add((0, "LAYER"), (2, name), (70, 0), (62, colour), (6, "CONTINUOUS"))
+    add((0, "ENDTAB"), (0, "ENDSEC"))
+    add((0, "SECTION"), (2, "ENTITIES"))
+
+    def line(layer: str, a: Pt, b: Pt) -> None:
+        add((0, "LINE"), (8, layer), (10, num(a[0])), (20, num(a[1])), (30, "0.0"),
+            (11, num(b[0])), (21, num(b[1])), (31, "0.0"))
+
+    def polyline(layer: str, pts: list[Pt], closed: bool = True) -> None:
+        add((0, "POLYLINE"), (8, layer), (66, 1), (10, "0.0"), (20, "0.0"), (30, "0.0"), (70, 1 if closed else 0))
+        for u, v in pts:
+            add((0, "VERTEX"), (8, layer), (10, num(u)), (20, num(v)), (30, "0.0"))
+        add((0, "SEQEND"), (8, layer))
+
+    def text(x: float, y: float, height: float, value: str) -> None:
+        add((0, "TEXT"), (8, "TEXT"), (10, num(x)), (20, num(y)), (30, "0.0"), (40, num(height)),
+            (1, _dxf_str(value)), (72, 1), (11, num(x)), (21, num(y)), (31, "0.0"))
+
+    for a, b in plan.walls:
+        line("WALLS", a, b)
+    for poly in plan.exterior_walls:
+        closed = len(poly) > 2 and poly[0] == poly[-1]
+        polyline("WALLS", poly[:-1] if closed else poly, closed)
+    rooms = result.get("rooms", {})
+    for key, p in plan.rooms.items():
+        polyline("ROOMS", p["polygon"])
+        for hole in p["holes"]:
+            polyline("ROOMS", hole)
+        r = rooms.get(key)
+        if r and p["label"]:
+            rw = max(q[0] for q in p["polygon"]) - min(q[0] for q in p["polygon"])
+            rd = max(q[1] for q in p["polygon"]) - min(q[1] for q in p["polygon"])
+            lines, size = fit_label(r, rw, rd, plan)
+            lx, ly = p["label"]
+            for k, value in enumerate(lines):
+                h = size if k == 0 else size * 0.72
+                text(lx, ly + size * 1.2 - k * size * 1.2, h, value)
+    for key, fl in plan.floors.items():
+        polyline("ROOMS", fl["polygon"])
+        for hole in fl["holes"]:
+            polyline("ROOMS", hole)
+        size = _text_limits(plan)[0] * 0.9
+        text(fl["label"][0], fl["label"][1] + size * 0.7, size, "unassigned floor")
+        text(fl["label"][0], fl["label"][1] - size * 0.7, size * 0.85, f"{fl['area_m2']:.1f} m2")
+    for d in plan.doorways:
+        line("DOORS", *d["plan_ends_mm"])
+    if plan.dock:
+        text(plan.dock[0], plan.dock[1], 120 * plan.factor, "dock")
+    add((0, "ENDSEC"), (0, "EOF"))
+    return "".join(f"{code:>3}\n{value}\n" for code, value in rows)
 
 
 # ---- export -----------------------------------------------------------------------
@@ -640,22 +1832,36 @@ def _write_private(path: pathlib.Path, data: bytes) -> None:
 
 
 def export(raw: bytes, out_dir: str | os.PathLike[str] | None = None, names: dict | None = None,
-           px_per_cell: int = 8) -> dict[str, Any]:
-    """Decode, measure and draw, then write map.raw.gz, rooms.json and floorplan.png into one new private folder.
+           px_per_cell: int = 8, calibrate: str | dict[str, Any] | None = None, dxf: bool = True) -> dict[str, Any]:
+    """Decode, measure and draw, then write map.raw.gz, rooms.json, floorplan.png, floorplan.svg and (unless
+    dxf=False) floorplan.dxf into one new private folder.
 
-    Everything is computed first and written into a temporary folder next to the target, which is then renamed,
-    so a failure leaves no partial output. Raises ValueError for an unusable blob or an existing target.
+    `calibrate` is a "X0,Y0 X1,Y1=MM" string or parse_calibration()'s result: one tape-measured wall that scales
+    every exported length, area and plan coordinate. Everything is computed first and written into a temporary
+    folder next to the target, which is then renamed, so a failure leaves no partial output. Raises ValueError for
+    an unusable blob, a refused calibration or an existing target.
     """
+    cal = parse_calibration(calibrate) if isinstance(calibrate, str) else calibrate
+    factor = float(cal["factor"]) if cal else 1.0
+    lo, hi = CALIBRATION_RANGE
+    if not lo <= factor <= hi:
+        raise ValueError(f"Scale factor {factor:.3f} is outside {lo}-{hi}; nothing was written.")
     plain = unpack(raw)
     grid = decode(plain)
     result = measure(grid, names)
+    plan = vectorize(grid, result, factor)
+    apply_scale(result, factor, cal["source"] if cal else None)
+    attach_plan(result, plan)
     ppc = fit_px_per_cell(grid, px_per_cell)
     if ppc != px_per_cell:
         result["warnings"].append(f"Picture scale lowered from {px_per_cell} to {ppc} px per cell to keep it "
                                   f"under {MAX_PNG_SIDE} px.")
     result["png_px_per_cell"] = ppc
     png = render_png(grid, result, ppc)
+    svg = render_svg(plan, result).encode()
+    dxf_text = render_dxf(plan, result).encode("ascii") if dxf else None
     blob = gzip.compress(plain, mtime=0)
+    names_out = ["map.raw.gz", "rooms.json", "floorplan.png", "floorplan.svg"] + (["floorplan.dxf"] if dxf else [])
 
     target = pathlib.Path(out_dir).expanduser() if out_dir else default_out_dir()
     target = pathlib.Path(os.path.abspath(target))
@@ -673,14 +1879,20 @@ def export(raw: bytes, out_dir: str | os.PathLike[str] | None = None, names: dic
         _write_private(tmp / "map.raw.gz", blob)
         _write_private(tmp / "rooms.json", (json.dumps(result, indent=1) + "\n").encode())
         _write_private(tmp / "floorplan.png", png)
+        _write_private(tmp / "floorplan.svg", svg)
+        if dxf_text is not None:
+            _write_private(tmp / "floorplan.dxf", dxf_text)
         os.rename(tmp, target)
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
     return {
         "out_dir": str(target),
-        "files": {name: str(target / name) for name in ("map.raw.gz", "rooms.json", "floorplan.png")},
+        "files": {name: str(target / name) for name in names_out},
         "house": result["house"],
+        "scale_factor": result["scale_factor"],
+        "plan_rotation_deg": plan.rotation_deg,
+        "doorways": [{k: d[k] for k in ("rooms", "width_mm", "width_ft_in", "centre_mm")} for d in plan.doorways],
         "rooms": {key: {k: r[k] for k in ("name", "width_mm", "depth_mm", "width_ft_in", "depth_ft_in",
                                           "area_m2", "area_ft2")}
                   for key, r in result["rooms"].items()},
