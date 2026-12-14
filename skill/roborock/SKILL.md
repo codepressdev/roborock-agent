@@ -14,6 +14,7 @@ Use the `roborock-agent` command on this machine. Commands print JSON. Only capt
 | `status` | state, battery, cleaning mode, suction, water, position, current room |
 | `rooms` | room numbers, app names and the person's nicknames |
 | `map [--room NAME] [--zone X0 Y0 X1 Y1]` | map picture with a labelled grid in millimetres (x across, y up), optionally cropped to a room, with a zone drawn |
+| `floorplan [--out DIR] [--from-raw FILE] [--px-per-cell N]` | read-only measured floor plan from the raw 50 mm map: per-room width × depth, area (m², ft²), neighbours, a true-scale PNG and the raw map in a new private folder; ±50 mm per edge, and furniture against walls can make rooms measure small; `--from-raw` rebuilds offline |
 | `approach [--room NAME \| --x X --y Y] [--stop-at-mm MM] [--step-mm MM] [--max-hops N]` | one continuous smooth LiDAR glide to an open-floor standoff ~1.0 m short of a target (default `--stop-at-mm 1000`, range 300–2500); tears down any `paused` job via `app_stop` first |
 | `vantage-points --room NAME [--max-points N] [--min-spacing-mm MM]` | up to `N` (1–8, default 3) well-spaced open-floor viewpoints in a room for searching when a photo guess is coarse |
 | `spot-inspect [--photo FILE]` | stationary native-resolution camera frame, fast floor pre-screen, and 1:1 zoomed candidate crops (`crop_image`); optional `--photo` ranks crops against a local reference photo |
